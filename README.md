@@ -1,135 +1,130 @@
 # final-review-bot
 
-A small Rust CLI for **very detailed PR explanations followed by independent Jev reviews**, intended to run inside a Flux instance. Workflows and tasks are JSON, not executable scripts.
+A small Rust CLI for **compact, source-grounded PR explanations followed by independent Jev grading** inside Flux. Workflows are JSON, not executable scripts.
 
-The bundled workflow has two tasks:
+The default workflow makes **two paid calls**: one explanation, then one `typesafe/jev-router` ADR-0002 review. No explanation continuations, automatic retries, reviewed-code execution, test execution, flag changes or PR writes.
 
-1. **`explain`** — describe the changes in accessible language, including before/after behavior, inferred rationale, every changed file, individual tests, their setup/mocks/assertions, and what the evidence does not prove.
-2. **`ld-e2e`** — one `typesafe/jev-router` request grading the explanation **and pinned source evidence** against ADR 0002 about explicit LaunchDarkly E2E mocks.
+## Architecture
 
-The bot does not run reviewed code, execute tests, change flags, post reviews, approve or merge PRs. A high grade is advisory, not proof of correctness.
+```mermaid
+flowchart LR
+  GH[GitHub: pinned heads + merge bases] --> S[Complete private snapshot]
+  S --> P[Local task-specific excerpts]
+  P --> C[Whole-plan cost admission]
+  C --> E[One compact explanation]
+  E --> J[One Jev review + visible source]
+```
+
+- **Private snapshot:** complete diff, changed head/base files, explicit context, immutable revisions, hashes and completeness checks.
+- **Explanation packet:** complete diff, test setup headers, static added-test inventory and explicit context. Large unchanged contracts/registries and redundant before-files are not resent.
+- **Judge packet:** browser/LD/shared-state excerpts and explicit context, plus the compact explanation. It does not receive the full source snapshot or full diff.
+- **Provenance:** contiguous excerpts have original source revisions, content hashes and visible line ranges. Full omission inventories stay private; model inputs disclose head/context omissions and the selection limitations. A quotation must exist in an excerpt actually shown to the judge.
+- **Completeness limits:** all changed lines remain in the explanation's diff. Oversized packets fail before spending, not by silently dropping changes. Selected excerpts may omit dependencies; the model must disclose uncertainty rather than invent context or treat absence as proof.
 
 ## Build
 
-Linux/Flux prerequisites: Rust **1.89+**, `gh`, `curl`, GNU `timeout`, `sha256sum`, and GitHub authentication. Only `serde` and `serde_json` are Rust dependencies.
+Linux/Flux prerequisites: Rust **1.89+**, installed `gh`, `curl`, GNU `timeout`, `sha256sum`, and GitHub authentication. Only `serde` and `serde_json` are Rust dependencies.
 
 ```sh
 cargo build --release --locked
 ./target/release/final-review-bot --help
 ```
 
-Use the existing `OPENROUTER_API_KEY` and `GH_TOKEN`/`GITHUB_TOKEN` injected by Flux. Never paste credentials into arguments or workflow files. `gh` handles GitHub authentication; this tool never extracts its token.
+Use Flux's existing `OPENROUTER_API_KEY` and `GH_TOKEN`/`GITHUB_TOKEN`. Never put credentials in arguments or workflows. The tool does not extract the GitHub token.
 
-## Review a PR or a set
+## Preview without spending
+
+```sh
+final-review-bot run --dry-run \
+  --pr example-org/app#123 \
+  --summary-model openai/gpt-6.1-sol
+```
+
+`--dry-run` builds private evidence packets and **`cost-plan.json`**, using unpaid GitHub reads and public model-price metadata. It needs no OpenRouter key, cannot dispatch model calls, and returns `planned`, not a review verdict. Dry-run evaluation never claims expected labels matched.
+
+For an existing private snapshot, verify its source hashes and plan without fetching the PR again:
+
+```sh
+cargo run --locked --example plan_snapshot -- \
+  "$HOME/private/evidence.json" "$HOME/private/new-plan" openai/gpt-6.1-sol
+```
+
+This example also disables paid dispatch; it may read the pinned rubric and public pricing metadata. It does not assert the historical PR head is still current.
+
+## Review a PR or set
 
 ```sh
 final-review-bot run --pr example-org/app#123
 
 final-review-bot run \
-  --pr https://github.com/example-org/frontend/pull/123 \
-  --pr example-org/backend#456 \
-  --summary-model openai/gpt-6.1-sol
+  --pr example-org/frontend#123 --pr example-org/backend#456 \
+  --summary-model openai/gpt-6.1-sol \
+  --context-path e2e/fixtures/flags.ts
 ```
 
-Without `--pr`, `gh pr view` discovers the PR for the **current Git checkout**. The bot does not guess all PRs associated with an instance, read Flux chat history or inspect private agent sessions. Supply each related PR explicitly.
+A PR set shares one explanation and its judges. Without `--pr`, `gh pr view` discovers only the current Git checkout's PR—not every PR associated with Flux, private sessions or chat history.
 
-Explanation model precedence: `--summary-model`, `FINAL_REVIEW_MODEL`, then `PI_MODEL` **only if `PI_PROVIDER=openrouter`**. There is no silent provider mapping or model fallback. Judge models are configured per JSON task.
+Explanation-model precedence: `--summary-model`, `FINAL_REVIEW_MODEL`, then `PI_MODEL` **only with `PI_PROVIDER=openrouter`**. No silent model/provider substitution. Each judge has its own explicit JSON model.
 
-### Depth and source context
+Unchanged tests/harnesses require repeated `--context-path PATH`; explicit context is sent completely or refused as too large. For different repos with different context paths, use separate runs. `--expect-head SHA` pins each PR in the same order. A moving or unexpected head fails before model calls.
 
-By default, 100 added/deleted diff lines require **1,000–2,000 substantive explanation lines**. A substantive line has at least five words. Blank lines and short headings do not count. Smaller changes have a 100-line floor. Explanations outside the requested band, with excessive exact repetition, missing changed-file paths, or a truncated final continuation are incomplete; no judge runs.
+## Sub-$0.50 cost design—not a billing guarantee
 
-One explanation task can make up to six bounded continuation calls. Each judge task makes exactly one call, with no automatic retry. This is a mechanical depth check, not a guarantee that all prose is useful or all tests were correctly understood.
+The invocation budget defaults to **$0.49**, and `--budget-usd` may lower, not raise it. Evaluation cases share that budget.
 
-```sh
-final-review-bot run --pr example-org/app#123 \
-  --context-path e2e/fixtures/flags.ts \
-  --context-path e2e/customer-profile.spec.ts \
-  --expect-head 0123456789abcdef0123456789abcdef01234567
-```
+Before the first paid request, the bot estimates the entire explanation-plus-judges plan, including maximum explanation space in the judge input. Each actual request is checked again. Reservations include bounded output, a **25% margin**, and an input heuristic of **UTF-8 bytes / 3 +512 framing tokens**. Cache discounts are not assumed; eligible long-context pricing tiers are considered conservatively.
 
-Changed files, their merge-base versions and a complete diff are collected automatically. The base-branch tip is recorded separately; it is not assumed to equal the diff's merge base. **Unchanged E2E tests and harnesses must be supplied with repeated `--context-path` options.** Paths resolve at each PR's pinned head. For different repos with different harness paths, use separate runs.
+**Jev's upfront routing price is unknown.** Its reservation explicitly assumes **$10/M input +$30/M output**, then applies the margin. This is a conservative planning assumption, **not a verified rate or upper bound**. The planner warns and records it; unknown prices are never treated as free. Other models need valid public price metadata.
 
-No evidence is silently truncated: PRs over 200 files, evidence over 2 MiB, unsupported binary/secret-file changes, missing requested context, diff-total mismatches and moving heads fail closed. This deliberately limits very large reviews. Explanations exceeding 10,000 required lines need a smaller PR set or an explicit `--min-lines N` depth override. Overrides are recorded; they are not equivalent to the default depth.
+Reservations are not refunded because a call happened to be cheap. Reported costs above the reservation increase committed spend. Unknown actual billing or an unexpected overrun stops further requests and preserves the response privately.
 
-## Workflows and ADR access
+**This is estimated admission, not a provider-enforced financial cap.** Token estimates, changing rates or unknown routing charges can still cause an overrun. Do not claim a measured sub-$0.50 bill from a dry run. A run that cannot fit the plan is refused before its next paid request; split the PR set or reduce explicit context instead of silently changing models or omitting changes.
+
+The default output limits are 3,000 explanation tokens and 1,500 judge tokens. Compact reports still cover individual changed tests: setup, mocks, action, assertions and limitations. Static added JS/TS titles must appear, but dynamic/parameterized/other-language tests are not universally inventoried. The old proportional line quota and `--min-lines` option are removed. Truncated/incomplete output is an error, not an excuse for another paid call.
+
+## JSON workflow and private ADR
 
 ```sh
 final-review-bot workflow
 final-review-bot run --workflow workflows/final-review.json --pr example-org/app#123
 ```
 
-Version 1 supports one root `summarize` task and ordered `judge` tasks, each depending on that explanation. IDs, dependencies, task types, rubric SHAs, output-token limits and thresholds are validated before model calls. Unknown fields and arbitrary shell tasks are rejected. Add another grading task by supplying its rubric, criterion IDs, model and threshold in JSON.
+**Schema v2** supports one root `summarize` task and ordered `judge` tasks depending on it. The bundled workflow has one judge. IDs, dependencies, models, token limits, rubric SHAs and criteria are validated. Old schema-v1 continuation/line-quota fields are rejected. Additional judges consume the same budget and each make one call.
 
-The bundled rubric references the owner's **private** `mazzdevs/mazzdevs-swe-preferences` repository at an immutable commit. Your `gh` identity needs access, or you must supply a workflow referencing your own ADR. Rubrics need a substantial `## Decision` section. ADR text is fetched privately at runtime, not embedded in this public repository. Rubric access is checked before spending on explanations.
+The bundled rubric is pinned in the owner's private `mazzdevs/mazzdevs-swe-preferences` repository. Your `gh` identity needs access, or supply your own workflow/rubric. ADR text is fetched privately, never embedded in public source. Named `## Example` sections and everything after them are excluded to avoid leaking evaluation answers.
 
-Named `## Example` sections and everything following them are excluded from model input to avoid exposing known evaluation answers. Provenance retains source revision and full/normative content hashes.
+The bundled judge packet is LD/E2E-focused. Other policies may need additional explicit context. Default-on loops and unit mocks do not establish flag-ON E2E coverage. Shared initialization needs ambient load, untouched dirty/Save state and navigation coverage; explicit OFF evidence matters where compatibility is claimed. Existing pinned tests can suffice; a new test file is not inherently required.
 
-For ADR 0002, passive default-on loops and unit-only mocks cannot establish new-path E2E coverage. Shared page initialization changes need explicit flag-ON ambient load, untouched dirty/Save state and navigation checks. OFF coverage is judged where applicable. Existing pinned E2E evidence can satisfy the rule; adding a new test file is not inherently required.
+Verdicts: `pass`, `fail`, `insufficient`, `not_applicable`. Passing criteria need exact visible head/context quotations; the explanation and PR description are not source proof. Grades remain advisory, not execution records, human approval or merge readiness. Omitted necessary context should produce `insufficient`, not a guessed pass.
 
-Strict verdicts are `pass`, `fail`, `insufficient` or `not_applicable`. Scores are integer 0–10 for pass/fail and null otherwise. Passing criteria require exact quotations from pinned source, not the explanation or PR description. Quotes and criterion completeness are checked locally; semantic relevance still relies on the model.
+## Privacy and artifacts
 
-## Private artifacts and costs
+Fresh **0700** directories under `$HOME/.local/state/final-review-bot/`, **0600** files:
 
-Default output is a fresh **0700** directory under `$HOME/.local/state/final-review-bot/`, with **0600** files:
+- `evidence.json`: complete private snapshot;
+- `explanation-packet.json`, `judge-packet.json`: excerpts and full local omission manifests;
+- `cost-plan.json`: planned calls, prices/assumptions, estimates and existing reservations;
+- `explain.md`, rubric provenance, raw judge JSON and validated `report.json`;
+- per-call request/start/receipt files and executable/workflow hash manifest.
 
-- `evidence.json`: revisions, source content, hashes and limitations;
-- `explain.md` and continuation parts: the long human-readable explanation;
-- rubric provenance, raw judge JSON and validated `report.json`;
-- per-call private request, started and receipt files: exact prompts, requested/returned models, token usage and reported cost;
-- `manifest.json`: tool version, executable hash, workflow hash and start time.
+`--out-dir` must be new. Never commit real evidence, private ADRs or reports. API credentials travel to curl on stdin, not argv/files; large request bodies use separate private files. HTTPS endpoint is fixed, redirects disabled, response/time/size bounds applied, and current environment credential values screened. This is not a universal secret scanner or a guarantee against model prompt injection.
 
-The CLI prints an outcome and artifact path rather than flooding the terminal. `--out-dir` must name a new directory. Never commit or publish reports containing private source. PR descriptions are mutable, hashed author claims, not historical CI evidence. No source inspection proves tests actually ran.
+Use `--timeout-seconds 900` for slow requests (30–1800; default 300). A timeout can still be billed and is never automatically retried.
 
-`--max-calls` defaults to **12 across the entire invocation**, including evaluation cases. Each call has an output-token limit, a five-minute network timeout by default and bounded response size. Use `--timeout-seconds 900` for slower, large-context reviews (allowed range 30–1800); the chosen timeout is recorded per attempt. A timed-out request can still be billed, and increasing its timeout does not retry it automatically. `--budget-usd 5` stops before the next call once *reported* cost reaches $5. **It is a spending target, not a billing cap**: routing prices may be unknown, a single call can cross it, and failed requests can still be billed. There are no automatic paid-call retries. Receipts distinguish unpriced calls rather than treating them as free.
+## Evaluation and offline checks
 
-Credentials travel to curl in stdin configuration, not argv or files. Large prompt bodies use separate private `0600` JSON files to avoid curl's configuration-line length limit; those files contain no authorization header. The fixed OpenRouter HTTPS endpoint does not follow redirects. Current environment credential values are screened out of prompt inputs; this is not a general secret scanner. Treat every PR and generated explanation as untrusted data. Prompt separation and citation checks cannot eliminate model prompt-injection risk.
+`final-review-bot eval --cases "$HOME/private/cases.json" --dry-run` plans 2–12 cases without paid calls. Remove `--dry-run` only after approving the spending assumptions. Case JSON has `version:1` and entries with `id`, `prs`, immutable `heads`, optional `context_paths`, `expected`, and optional `min_score`/`max_score`. Expected labels stay local and are never sent to models. Real cases/reports belong outside this repository.
 
-## Evaluate without leaking answer labels
-
-Keep case definitions and real reports outside this public checkout. Example structure, using placeholder PRs and SHAs:
-
-```json
-{
-  "version": 1,
-  "cases": [
-    {
-      "id": "missing-explicit-mock",
-      "prs": ["example-org/app#123"],
-      "heads": ["0123456789abcdef0123456789abcdef01234567"],
-      "context_paths": ["e2e/fixtures/flags.ts"],
-      "expected": "fail",
-      "max_score": 4
-    },
-    {
-      "id": "explicit-coverage",
-      "prs": ["example-org/app#124"],
-      "heads": ["abcdef0123456789abcdef0123456789abcdef0123"],
-      "context_paths": ["e2e/fixtures/flags.ts"],
-      "expected": "pass",
-      "min_score": 8
-    }
-  ]
-}
-```
-
-```sh
-final-review-bot eval --cases "$HOME/private/review-cases.json" --max-calls 12
-```
-
-Expected labels and score ranges are compared locally, **never sent to the models**. Cases may specify a recorded `min_lines` override for cost-bounded large-PR calibration; a CLI override takes precedence. Operational failures stop the suite and are not passes. `not_applicable` is never counted as a high-scoring positive. A small calibration suite is not a general accuracy or stability benchmark.
-
-Run exits: **0** pass/not-applicable, **1** failed review, **2** operational/incomplete, **3** insufficient evidence. Eval exits **0** only if every case matches its expected verdict and score range; inspect the JSON to distinguish mismatches from errors.
-
-## Offline development checks
+Run exits: 0 pass/not-applicable/**planned**, 1 failed review, 2 operational/incomplete, 3 insufficient. Actual evaluation exits 0 only when every expected verdict/range matches; `not_applicable` is not a compliant positive. Dry-run evaluation reports `all_planned`, with `all_matched:null`.
 
 ```sh
 cargo fmt -- --check
 cargo test --locked
+cargo build --locked --examples
 cargo build --locked
 python3 -m unittest discover -s tests -v
 cargo clippy --locked --all-targets -- -D warnings
 cargo build --release --locked
 ```
 
-Python is only used by the dependency-free offline test harness, not the CLI. Synthetic fake-gh/fake-curl tests never access real GitHub, private ADRs or paid models. CI runs these checks without an OpenRouter key and never uploads private run artifacts.
+Synthetic tests use fake GitHub/OpenRouter transports, not real credentials, PR source or paid models. CI never uploads runtime artifacts. Historical old-architecture calibration does not establish the quality or actual cost of this rework; live recalibration requires separate authorization.

@@ -274,16 +274,20 @@ impl Evidence {
             source.repo == repo
                 && source.revision == revision
                 && source.path == path
-                && source.kind != "diff"
-                && source.kind != "author_claim"
+                && source.kind == kind
         }) {
-            self.sources.push(Source::new(
-                kind,
-                repo,
-                revision,
-                path,
-                file(repo, revision, path)?,
-            )?);
+            let existing = self.sources.iter().find(|s| {
+                s.repo == repo
+                    && s.revision == revision
+                    && s.path == path
+                    && ["head_source", "base_source", "context_source"].contains(&s.kind.as_str())
+            });
+            let content = match existing {
+                Some(source) => source.content.clone(),
+                None => file(repo, revision, path)?,
+            };
+            self.sources
+                .push(Source::new(kind, repo, revision, path, content)?);
         }
         Ok(())
     }

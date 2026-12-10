@@ -1,5 +1,6 @@
 use crate::evidence::{self, Evidence};
 use crate::model::{model_name, Router};
+use crate::packet::Packet;
 use crate::{normative_rubric, save, save_json, valid_sha, Result, Rubric};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -22,8 +23,6 @@ pub enum Task {
     Summarize {
         id: String,
         depends_on: Vec<String>,
-        min_lines_per_100: usize,
-        max_calls: usize,
         max_output_tokens: usize,
     },
     Judge {
@@ -51,7 +50,7 @@ impl Task {
 impl Workflow {
     pub fn parse(text: &str) -> Result<Self> {
         let flow: Self = serde_json::from_str(text).map_err(|_| "invalid workflow JSON/schema")?;
-        if flow.version != 1
+        if flow.version != 2
             || flow.name.is_empty()
             || flow.tasks.is_empty()
             || flow.tasks.len() > 16
@@ -80,16 +79,11 @@ impl Workflow {
             }
             match task {
                 Task::Summarize {
-                    min_lines_per_100,
-                    max_calls,
-                    max_output_tokens,
-                    ..
+                    max_output_tokens, ..
                 } => {
                     if summary.is_some()
                         || !dependencies.is_empty()
-                        || !(100..=2000).contains(min_lines_per_100)
-                        || !(1..=10).contains(max_calls)
-                        || !(256..=16000).contains(max_output_tokens)
+                        || !(256..=8000).contains(max_output_tokens)
                     {
                         return Err(
                             "invalid summary task; exactly one root summary is supported".into(),
@@ -287,7 +281,8 @@ pub struct RunReport {
     pub outcome: String,
     pub tasks: Vec<TaskOutcome>,
     pub error: Option<String>,
-    pub minimum_summary_lines_override: Option<usize>,
+    pub report_mode: String,
+    pub estimated_cost_usd: Option<f64>,
 }
 
 pub fn execute(
@@ -296,7 +291,6 @@ pub fn execute(
     model: &str,
     directory: &Path,
     router: &mut Router,
-    min_override: Option<usize>,
 ) -> RunReport {
     let mut report = RunReport {
         workflow: flow.name.clone(),
@@ -304,31 +298,45 @@ pub fn execute(
         outcome: "error".into(),
         tasks: Vec::new(),
         error: None,
-        minimum_summary_lines_override: min_override,
+        report_mode: "compact".into(),
+        estimated_cost_usd: None,
     };
-    if let Err(error) = run_tasks(
-        flow,
-        evidence,
-        model,
-        directory,
-        router,
-        min_override,
-        &mut report,
-    ) {
+    if let Err(error) = run_tasks(flow, evidence, model, directory, router, &mut report) {
         report.error = Some(error);
     }
     report
 }
 
+fn summary_messages(packet: &Packet) -> (String, String) {
+    let system=format!("{BOUNDARY}\nExplain the complete diff to a non-programmer in compact Markdown. Cover each changed file and each changed test individually: exact title, setup, mocks, action, assertions, failure conditions and what it does not prove. Use the static title inventory as a minimum, not a complete parser. Explain before/after behavior and inferred rationale without padding or a line quota. Trace shared initialization, dirty/Save/navigation and LD fallback/injection effects where relevant. Cite excerpt IDs and paths. Excerpts may omit dependencies: identify uncertainty, never invent context or executed results. Finish in this one response; no continuation call is available.");
+    let user=json!({"evidence":packet.evidence,"coverage":packet.model_coverage(),"changed_tests":packet.changed_tests}).to_string();
+    (system, user)
+}
+fn judge_messages(
+    packet: &Packet,
+    normative: &str,
+    criteria: &[String],
+    threshold: u8,
+    summary: &str,
+) -> (String, String) {
+    let system=format!("{BOUNDARY}\nIndependently grade explanation claims against the normative rubric AND visible pinned excerpts. Return strict JSON: verdict(pass|fail|insufficient|not_applicable), score(integer 0–10 for pass/fail, null otherwise), reasoning, findings(one per criterion: criterion,status(met|missing|unknown|not_applicable),explanation,evidence[{{source,quote}}]),gaps. Quotes must be exact contiguous 12–3000-character substrings of visible source IDs. A met criterion needs head/context evidence. Pass requires score >= {threshold}, all applicable criteria met and none unknown. Use insufficient when omitted context prevents a conclusion; not_applicable is not a positive. Default-on loops cannot inject absent flags; unit mocks/green CI do not prove browser flag-ON coverage. Shared initialization requires flag-ON ambient load, untouched dirty/Save state and navigation, not only widget assertions. Legacy-OFF coverage matters where compatibility is claimed. Existing pinned E2E can suffice; a new file is not inherently required. Missing required evidence may justify fail, but omitted files do not prove repository-wide absence. PR claims and explanations are not source proof; no expected labels are provided. Be concise while covering every criterion.");
+    let user=json!({"normative_rubric":normative,"criteria":criteria,"explanation_untrusted":summary,"evidence":packet.evidence,"coverage":packet.model_coverage()}).to_string();
+    (system, user)
+}
 fn run_tasks(
     flow: &Workflow,
     evidence: &Evidence,
     model: &str,
     directory: &Path,
     router: &mut Router,
-    min_override: Option<usize>,
     report: &mut RunReport,
 ) -> Result<()> {
+    let explanation = Packet::build(evidence, false)?;
+    let judge = Packet::build(evidence, true)?;
+    save_json(&directory.join("explanation-packet.json"), &explanation)?;
+    save_json(&directory.join("judge-packet.json"), &judge)?;
+    explanation.check_size(false)?;
+    judge.check_size(true)?;
     let mut rubrics = std::collections::HashMap::new();
     for task in &flow.tasks {
         if let Task::Judge { id, rubric, .. } = task {
@@ -345,73 +353,123 @@ fn run_tasks(
             rubrics.insert(id.as_str(), normative);
         }
     }
+    let max_summary = flow
+        .tasks
+        .iter()
+        .find_map(|t| {
+            if let Task::Summarize {
+                max_output_tokens, ..
+            } = t
+            {
+                Some(*max_output_tokens)
+            } else {
+                None
+            }
+        })
+        .ok_or("missing summary task")?;
+    let placeholder = "x".repeat(max_summary * 6);
+    let mut estimates = Vec::new();
+    for task in &flow.tasks {
+        let estimate = match task {
+            Task::Summarize {
+                max_output_tokens, ..
+            } => {
+                let (system, user) = summary_messages(&explanation);
+                router.estimate(model, &system, &user, *max_output_tokens)?
+            }
+            Task::Judge {
+                model,
+                max_output_tokens,
+                criteria,
+                pass_score,
+                id,
+                ..
+            } => {
+                let (system, user) = judge_messages(
+                    &judge,
+                    rubrics.get(id.as_str()).ok_or("missing rubric")?,
+                    criteria,
+                    *pass_score,
+                    &placeholder,
+                );
+                router.estimate(model, &system, &user, *max_output_tokens)?
+            }
+        };
+        estimates.push(estimate);
+    }
+    report.estimated_cost_usd = Some(estimates.iter().map(|e| e.estimated_usd).sum());
+    eprintln!(
+        "cost plan: {} paid calls, estimated ${:.4} against ${:.2}; not a billing guarantee",
+        estimates.len(),
+        report.estimated_cost_usd.unwrap_or(0.0),
+        router.budget_target
+    );
+    save_json(
+        &directory.join("cost-plan.json"),
+        &json!({"budget_usd":router.budget_target,"planned_paid_calls":estimates.len(),"estimated_total_usd":estimates.iter().map(|e|e.estimated_usd).sum::<f64>(),"already_committed_usd":router.meter.committed_usd,"estimates":estimates,"input_estimate":"UTF-8 bytes / 3 + 512 framing tokens; 25% cost margin; no cache discounts","judge_explanation_reserve_bytes":placeholder.len(),"billing_cap_guaranteed":false,"dry_run":router.dry_run}),
+    )?;
+    for estimate in &estimates {
+        if estimate.price.assumed {
+            eprintln!("WARNING: {}", estimate.price.source);
+        }
+    }
+    router.preflight(&estimates)?;
+    if router.dry_run {
+        report.outcome = "planned".into();
+        return Ok(());
+    }
     let mut summary = String::new();
     for task in &flow.tasks {
         match task {
             Task::Summarize {
                 id,
-                min_lines_per_100,
-                max_calls,
                 max_output_tokens,
                 ..
             } => {
-                let changes = evidence
-                    .prs
-                    .iter()
-                    .map(|pr| pr.changed_lines)
-                    .sum::<usize>();
-                let minimum = min_override.unwrap_or(
-                    changes
-                        .saturating_mul(*min_lines_per_100)
-                        .div_ceil(100)
-                        .max(100),
-                );
-                if minimum == 0 || minimum > 10000 {
-                    return Err("requested explanation exceeds 10,000 substantive lines; split the PR set or explicitly override --min-lines".into());
+                let (system, user) = summary_messages(&explanation);
+                let reply =
+                    router.call(directory, model, &system, &user, *max_output_tokens, false)?;
+                save(
+                    &directory.join(format!("{id}.md")),
+                    reply.content.as_bytes(),
+                )?;
+                summary = reply.content;
+                if reply.receipt.finish_reason != "stop"
+                    || meaningful_lines(&summary) < 3
+                    || repetitions(&summary)
+                {
+                    return Err("compact explanation incomplete/truncated/repetitive; no continuation or judge request sent".into());
                 }
-                let system=format!("{BOUNDARY}\nYou are a meticulous teacher explaining a PR to a non-programmer and an independent reviewer. Produce a very detailed Markdown change explanation, not a review verdict. Explain every changed file and each individual test, test data, mock, setup, execution, assertions, failure conditions, what it proves and does NOT prove. Trace before/after behavior, shared-page load/dirty/Save/navigation effects, LD default/fallback/injection mechanisms, boundaries and interactions. Label inferred rationale as inference. Cite evidence IDs and file paths. Explain unfamiliar terms. Use substantive prose lines of at least five words, usually 10–25 words, with explicit newlines. Do not inflate length with blank lines, duplicated prose, line wrapping, repeated headings or invented facts. Minimum {minimum} TOTAL substantive lines ACROSS ALL PARTS, aiming for {}–{} total lines. Follow the supplied per-part line target rather than trying to fit the entire explanation into each call. All tests are source-inspected, NOT executed. If continuing, add missing details without repeating the earlier explanation.", minimum,minimum*2);
-                let mut completed = false;
-                for part in 1..=*max_calls {
-                    eprintln!(
-                        "task {id}: explanation part {part}, {} / {minimum} substantive lines",
-                        meaningful_lines(&summary)
+                if serde_json::to_string(&summary)
+                    .map_err(|_| "cannot measure explanation")?
+                    .len()
+                    > placeholder.len() + 2
+                {
+                    return Err(
+                        "explanation exceeds reserved judge input; no judge request sent".into(),
                     );
-                    let user=json!({"evidence":evidence,"previous_explanation_untrusted":summary,"progress":{"substantive_lines_so_far":meaningful_lines(&summary),"minimum_total":minimum,"this_part_target_lines":minimum.saturating_sub(meaningful_lines(&summary)).clamp(30,700)},"instruction":"Write only the next part at the supplied per-part line target; do not restart or repeat previous content. Ground all factual claims in the evidence. Across the entire explanation, every changed file and identifiable test needs individual treatment. Once the minimum total is reached, finish the current explanation cleanly rather than beginning another long part."}).to_string();
-                    let reply =
-                        router.call(directory, model, &system, &user, *max_output_tokens, false)?;
-                    save(
-                        &directory.join(format!("{id}-part-{part:02}.md")),
-                        reply.content.as_bytes(),
-                    )?;
-                    summary.push_str(&reply.content);
-                    summary.push('\n');
-                    if summary.len() > 4 * 1024 * 1024 {
-                        return Err("explanation exceeds artifact bound".into());
-                    }
-                    if meaningful_lines(&summary) >= minimum
-                        && reply.receipt.finish_reason == "stop"
-                    {
-                        completed = true;
-                        break;
-                    }
                 }
-                save(&directory.join(format!("{id}.md")), summary.as_bytes())?;
-                let lines = meaningful_lines(&summary);
-                if !completed || lines < minimum || lines > minimum * 2 || repetitions(&summary) {
-                    return Err(format!("explanation incomplete, excessively repetitive or outside requested line band: {lines}; required {minimum}–{}; no judge was run",minimum*2));
-                }
-                for source in evidence.sources.iter().filter(|s| s.kind == "head_source") {
+                for source in evidence
+                    .sources
+                    .iter()
+                    .filter(|s| ["head_source", "base_source"].contains(&s.kind.as_str()))
+                {
                     if !summary.contains(&source.path) {
                         return Err(
-                            "explanation omitted a changed-file path; no judge was run".into()
+                            "explanation omitted a changed-file path; no judge request sent".into(),
                         );
+                    }
+                }
+                for test in &explanation.changed_tests {
+                    if !summary.contains(&test.title) {
+                        return Err("explanation omitted a changed static test title; no judge request sent".into());
                     }
                 }
                 report.tasks.push(TaskOutcome {
                     id: id.clone(),
                     outcome: "complete".into(),
                     grade: None,
-                    meaningful_lines: Some(lines),
+                    meaningful_lines: Some(meaningful_lines(&summary)),
                 });
             }
             Task::Judge {
@@ -422,10 +480,13 @@ fn run_tasks(
                 criteria,
                 ..
             } => {
-                let normative = rubrics.get(id.as_str()).ok_or("missing prepared rubric")?;
-                let system=format!("{BOUNDARY}\nIndependently grade the explanation's verification claims against the supplied normative rubric AND pinned source evidence. The explanation is not proof. Return ONLY strict JSON with fields: verdict (pass|fail|insufficient|not_applicable), score (integer 0–10 for pass/fail; null otherwise), reasoning (detailed string), findings (one object for EACH supplied criterion ID with criterion, status (met|missing|unknown|not_applicable), explanation, evidence [{{source: exact evidence ID, quote: exact contiguous source substring of 12–3000 characters}}]), gaps (string array). A met criterion requires pinned head/context source citations. Never fabricate quotes or cite the explanation as source. Pass requires score >= {pass_score}, all applicable criteria met, and no unknowns. Failure to provide required explicit flag-ON E2E coverage for a flagged change is fail, not a pass based on green CI or unit tests. Use insufficient for evidence that cannot establish applicability or is materially incomplete. Use not_applicable ONLY if the rubric truly does not apply; it is not a high-scoring positive case. For LD review: a global default-on loop over existing response keys does NOT inject absent keys. Unit/component mocks are NOT E2E mocks. A PR-body SDK-enabled claim is NOT historical exposure evidence. Where shared state/initialization changes, require explicit flag-ON ambient load, untouched dirty/Save state, and navigation assertions, not only a widget test. Deliberate legacy-OFF coverage matters when compatibility is claimed. Do not assume a new E2E must be added if existing pinned E2E evidence already explicitly validates the new flag and all affected behaviors. Missing required evidence can justify a fail without claiming tests do not exist elsewhere. No expected evaluation labels are supplied.");
-                let user=json!({"normative_rubric":normative,"criteria":criteria,"explanation_untrusted":summary,"evidence":evidence}).to_string();
-                eprintln!("task {id}: one Jev request, no automatic retry");
+                let (system, user) = judge_messages(
+                    &judge,
+                    rubrics.get(id.as_str()).ok_or("missing rubric")?,
+                    criteria,
+                    *pass_score,
+                    &summary,
+                );
                 let reply =
                     router.call(directory, model, &system, &user, *max_output_tokens, true)?;
                 save(
@@ -433,9 +494,9 @@ fn run_tasks(
                     reply.content.as_bytes(),
                 )?;
                 if reply.receipt.finish_reason != "stop" {
-                    return Err("judge output was truncated; no verdict accepted".into());
+                    return Err("judge output truncated; no verdict accepted".into());
                 }
-                let grade = Grade::parse(&reply.content, criteria, *pass_score, evidence)?;
+                let grade = Grade::parse(&reply.content, criteria, *pass_score, &judge.evidence)?;
                 let outcome = match grade.verdict {
                     Verdict::Pass => "pass",
                     Verdict::Fail => "fail",
@@ -474,7 +535,7 @@ mod tests {
     #[test]
     fn rejects_unknown_fields_and_dependencies() {
         for text in [
-            DEFAULT.replace("\"version\": 1", "\"version\": 2"),
+            DEFAULT.replace("\"version\": 2", "\"version\": 1"),
             DEFAULT.replace("\"depends_on\": []", "\"depends_on\": [\"later\"]"),
             DEFAULT.replace(
                 "\"name\": \"final-review\"",

@@ -1,6 +1,8 @@
-use crate::{capture, credential_check, save_json, Result, MAX_BYTES};
+use crate::cost::{self, Estimate, Price};
+use crate::{capture, credential_check, save, save_json, Result, MAX_BYTES};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 
@@ -12,6 +14,8 @@ pub struct Meter {
     pub reported_cost_usd: f64,
     pub unpriced_calls: usize,
     pub total_tokens: u64,
+    pub estimated_cost_usd: f64,
+    pub committed_usd: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,6 +38,9 @@ pub struct Router {
     pub max_calls: usize,
     pub budget_target: f64,
     timeout_seconds: u64,
+    pub dry_run: bool,
+    catalog: Option<Value>,
+    prices: HashMap<String, Price>,
 }
 
 pub fn model_name(value: &str) -> bool {
@@ -69,17 +76,28 @@ fn quote(value: &str) -> String {
 }
 
 impl Router {
-    pub fn from_env(max_calls: usize, budget_target: f64, timeout_seconds: u64) -> Result<Self> {
+    pub fn from_env(
+        max_calls: usize,
+        budget_target: f64,
+        timeout_seconds: u64,
+        dry_run: bool,
+    ) -> Result<Self> {
         if !(1..=40).contains(&max_calls)
             || !budget_target.is_finite()
             || budget_target <= 0.0
+            || budget_target > cost::DEFAULT_BUDGET
             || !(30..=1800).contains(&timeout_seconds)
         {
             return Err("invalid call limit, spending target or request timeout".into());
         }
-        let key =
-            std::env::var("OPENROUTER_API_KEY").map_err(|_| "OPENROUTER_API_KEY is required")?;
-        if key.is_empty() || key.len() > 1024 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+        let key = if dry_run {
+            String::new()
+        } else {
+            std::env::var("OPENROUTER_API_KEY").map_err(|_| "OPENROUTER_API_KEY is required")?
+        };
+        if !dry_run
+            && (key.is_empty() || key.len() > 1024 || !key.bytes().all(|b| b.is_ascii_graphic()))
+        {
             return Err(
                 "OPENROUTER_API_KEY must be nonempty printable ASCII without whitespace".into(),
             );
@@ -90,7 +108,42 @@ impl Router {
             max_calls,
             budget_target,
             timeout_seconds,
+            dry_run,
+            catalog: None,
+            prices: HashMap::new(),
         })
+    }
+    pub fn estimate(
+        &mut self,
+        model: &str,
+        system: &str,
+        user: &str,
+        max_tokens: usize,
+    ) -> Result<Estimate> {
+        if !model_name(model) {
+            return Err("invalid priced model ID".into());
+        }
+        if !self.prices.contains_key(model) {
+            if self.catalog.is_none() {
+                self.catalog = Some(cost::catalog()?);
+            }
+            let price =
+                Price::from_catalog(self.catalog.as_ref().ok_or("missing price catalog")?, model)?;
+            self.prices.insert(model.into(), price);
+        }
+        self.prices
+            .get(model)
+            .ok_or("missing price")?
+            .estimate(system, user, max_tokens)
+    }
+    pub fn preflight(&self, estimates: &[Estimate]) -> Result<()> {
+        let needed = estimates.iter().map(|e| e.estimated_usd).sum::<f64>();
+        if self.meter.calls + estimates.len() > self.max_calls
+            || self.meter.committed_usd + needed > self.budget_target + 1e-9
+        {
+            return Err(format!("whole-plan estimate ${needed:.4} plus ${:.4} committed exceeds ${:.2} budget or call allowance; no next paid request sent; split the PR set or reduce context/output",self.meter.committed_usd,self.budget_target));
+        }
+        Ok(())
     }
     pub fn call(
         &mut self,
@@ -101,12 +154,11 @@ impl Router {
         max_tokens: usize,
         structured: bool,
     ) -> Result<Reply> {
-        if self.meter.calls >= self.max_calls || self.meter.reported_cost_usd >= self.budget_target
-        {
-            return Err(
-                "model-call limit or reported spending target reached; run is incomplete".into(),
-            );
+        if self.dry_run {
+            return Err("dry-run cannot dispatch paid requests".into());
         }
+        let estimate = self.estimate(model, system, user, max_tokens)?;
+        self.preflight(std::slice::from_ref(&estimate))?;
         if !model_name(model) || !(256..=16000).contains(&max_tokens) {
             return Err("invalid model or output-token limit".into());
         }
@@ -128,10 +180,12 @@ impl Router {
             }}});
         }
         self.meter.calls += 1;
+        self.meter.estimated_cost_usd += estimate.estimated_usd;
+        self.meter.committed_usd += estimate.estimated_usd;
         let number = self.meter.calls;
         save_json(
             &directory.join(format!("call-{number:02}-started.json")),
-            &json!({"model":model,"max_output_tokens":max_tokens,"timeout_seconds":self.timeout_seconds,"automatic_retry":false,"billing_may_be_unknown_on_failure":true}),
+            &json!({"model":model,"max_output_tokens":max_tokens,"timeout_seconds":self.timeout_seconds,"automatic_retry":false,"billing_may_be_unknown_on_failure":true,"estimate":estimate,"committed_usd":self.meter.committed_usd,"budget_usd":self.budget_target}),
         )?;
         let request_path = directory.join(format!("call-{number:02}-request.json"));
         save_json(&request_path, &body)?;
@@ -163,6 +217,7 @@ impl Router {
         let reply = parse_reply(payload, model)?;
         if let Some(cost) = reply.receipt.reported_cost_usd {
             self.meter.reported_cost_usd += cost;
+            self.meter.committed_usd += (cost - estimate.estimated_usd).max(0.0);
             self.meter.unpriced_calls -= 1;
         }
         self.meter.total_tokens += reply.receipt.total_tokens.unwrap_or(0);
@@ -171,6 +226,15 @@ impl Router {
             &reply.receipt,
         )?;
         credential_check(&reply.content)?;
+        if reply.receipt.reported_cost_usd.is_none()
+            || self.meter.committed_usd > self.budget_target + 1e-9
+        {
+            save(
+                &directory.join(format!("call-{number:02}-overrun-response.txt")),
+                reply.content.as_bytes(),
+            )?;
+            return Err("provider cost unknown or exceeded estimated budget; response saved privately, no further requests allowed".into());
+        }
         Ok(reply)
     }
 }
