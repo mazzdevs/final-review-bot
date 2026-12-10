@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "name": "final-review",
+  "tasks": [
+    {
+      "id": "explain",
+      "kind": "summarize",
+      "depends_on": [],
+      "min_lines_per_100": 1000,
+      "max_calls": 6,
+      "max_output_tokens": 12000
+    },
+    {
+      "id": "ld-e2e",
+      "kind": "judge",
+      "depends_on": ["explain"],
+      "model": "typesafe/jev-router",
+      "max_output_tokens": 4000,
+      "pass_score": 8,
+      "criteria": ["explicit_flag_on", "ambient_page", "legacy_flag_off", "evidence_integrity"],
+      "rubric": {
+        "repo": "mazzdevs/mazzdevs-swe-preferences",
+        "path": "adr/0002-mock-ld-flags-in-e2e-verification.md",
+        "revision": "cf367048547a0d4d1f140e95ca44b7f0020ce59d"
+      }
+    }
+  ]
+}

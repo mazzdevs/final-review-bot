@@ -1,0 +1,244 @@
+use crate::{capture, credential_check, save_json, Result, MAX_BYTES};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::Path;
+use std::process::Command;
+
+const ENDPOINT: &str = "https://openrouter.ai/api/v1/chat/completions";
+
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct Meter {
+    pub calls: usize,
+    pub reported_cost_usd: f64,
+    pub unpriced_calls: usize,
+    pub total_tokens: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Receipt {
+    pub requested_model: String,
+    pub returned_model: String,
+    pub finish_reason: String,
+    pub reported_cost_usd: Option<f64>,
+    pub total_tokens: Option<u64>,
+}
+
+pub struct Reply {
+    pub content: String,
+    pub receipt: Receipt,
+}
+
+pub struct Router {
+    key: String,
+    pub meter: Meter,
+    pub max_calls: usize,
+    pub budget_target: f64,
+}
+
+pub fn model_name(value: &str) -> bool {
+    value.len() <= 160
+        && value.contains('/')
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"/._:-".contains(&c))
+}
+
+pub fn summary_model(explicit: Option<&str>) -> Result<String> {
+    let from_env = std::env::var("FINAL_REVIEW_MODEL").ok();
+    let current = (std::env::var("PI_PROVIDER").as_deref() == Ok("openrouter"))
+        .then(|| std::env::var("PI_MODEL").ok())
+        .flatten();
+    let model = explicit.map(str::to_owned).or(from_env).or(current).ok_or(
+        "set --summary-model or FINAL_REVIEW_MODEL; current Flux model is not an OpenRouter model",
+    )?;
+    if !model_name(&model) {
+        return Err("invalid OpenRouter model ID".into());
+    }
+    Ok(model)
+}
+
+fn quote(value: &str) -> String {
+    let escaped = value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t");
+    format!("\"{escaped}\"")
+}
+
+impl Router {
+    pub fn from_env(max_calls: usize, budget_target: f64) -> Result<Self> {
+        if !(1..=40).contains(&max_calls) || !budget_target.is_finite() || budget_target <= 0.0 {
+            return Err("invalid call limit or spending target".into());
+        }
+        let key =
+            std::env::var("OPENROUTER_API_KEY").map_err(|_| "OPENROUTER_API_KEY is required")?;
+        if key.is_empty() || key.len() > 1024 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(
+                "OPENROUTER_API_KEY must be nonempty printable ASCII without whitespace".into(),
+            );
+        }
+        Ok(Self {
+            key,
+            meter: Meter::default(),
+            max_calls,
+            budget_target,
+        })
+    }
+    pub fn call(
+        &mut self,
+        directory: &Path,
+        model: &str,
+        system: &str,
+        user: &str,
+        max_tokens: usize,
+        structured: bool,
+    ) -> Result<Reply> {
+        if self.meter.calls >= self.max_calls || self.meter.reported_cost_usd >= self.budget_target
+        {
+            return Err(
+                "model-call limit or reported spending target reached; run is incomplete".into(),
+            );
+        }
+        if !model_name(model) || !(256..=16000).contains(&max_tokens) {
+            return Err("invalid model or output-token limit".into());
+        }
+        credential_check(system)?;
+        credential_check(user)?;
+        let mut body = json!({"model": model, "max_completion_tokens": max_tokens, "usage": {"include": true}, "messages": [{"role":"system","content":system},{"role":"user","content":user}]});
+        if structured {
+            body["temperature"] = json!(0);
+            body["response_format"] = json!({"type":"json_schema","json_schema":{"name":"review_grade","strict":true,"schema":{
+                "type":"object","additionalProperties":false,"required":["verdict","score","reasoning","findings","gaps"],"properties":{
+                    "verdict":{"type":"string","enum":["pass","fail","insufficient","not_applicable"]},
+                    "score":{"anyOf":[{"type":"integer","minimum":0,"maximum":10},{"type":"null"}]},
+                    "reasoning":{"type":"string"},"gaps":{"type":"array","items":{"type":"string"}},
+                    "findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["criterion","status","explanation","evidence"],"properties":{
+                        "criterion":{"type":"string"},"status":{"type":"string","enum":["met","missing","unknown","not_applicable"]},"explanation":{"type":"string"},
+                        "evidence":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["source","quote"],"properties":{"source":{"type":"string"},"quote":{"type":"string"}}}}
+                    }}}
+                }
+            }}});
+        }
+        self.meter.calls += 1;
+        let number = self.meter.calls;
+        save_json(
+            &directory.join(format!("call-{number:02}-started.json")),
+            &json!({"model":model,"max_output_tokens":max_tokens,"automatic_retry":false,"billing_may_be_unknown_on_failure":true}),
+        )?;
+        let request_path = directory.join(format!("call-{number:02}-request.json"));
+        save_json(&request_path, &body)?;
+        let request_path = std::fs::canonicalize(request_path)
+            .map_err(|_| "cannot resolve private request file")?;
+        let config = format!("url = {url}\nrequest = \"POST\"\nheader = {authorization}\nheader = \"Content-Type: application/json\"\ndata-binary = {body}\nconnect-timeout = 10\nmax-time = 300\nmax-filesize = {MAX_BYTES}\nproto = \"=https\"\nproto-redir = \"=https\"\ntlsv1.2\nsilent\nwrite-out = \"\\n%{{http_code}}\"\n", url=quote(ENDPOINT), authorization=quote(&format!("Authorization: Bearer {}",self.key)), body=quote(&format!("@{}",request_path.display())));
+        let mut command = Command::new("curl");
+        command.args(["--disable", "--config", "-"]).env_clear();
+        if let Some(path) = std::env::var_os("PATH") {
+            command.env("PATH", path);
+        }
+        self.meter.unpriced_calls += 1;
+        let bytes = capture(&mut command, Some(config.as_bytes()), MAX_BYTES)?;
+        let raw = String::from_utf8(bytes).map_err(|_| "OpenRouter response is not UTF-8")?;
+        let (payload, code) = raw
+            .trim_end()
+            .rsplit_once('\n')
+            .ok_or("missing OpenRouter HTTP status")?;
+        if code != "200" {
+            return Err(format!(
+                "OpenRouter HTTP {}; response body suppressed; no retry",
+                if code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()) {
+                    code
+                } else {
+                    "unknown"
+                }
+            ));
+        }
+        let reply = parse_reply(payload, model)?;
+        if let Some(cost) = reply.receipt.reported_cost_usd {
+            self.meter.reported_cost_usd += cost;
+            self.meter.unpriced_calls -= 1;
+        }
+        self.meter.total_tokens += reply.receipt.total_tokens.unwrap_or(0);
+        save_json(
+            &directory.join(format!("call-{number:02}-receipt.json")),
+            &reply.receipt,
+        )?;
+        credential_check(&reply.content)?;
+        Ok(reply)
+    }
+}
+
+pub fn parse_reply(raw: &str, requested: &str) -> Result<Reply> {
+    let value: Value =
+        serde_json::from_str(raw).map_err(|_| "OpenRouter returned malformed JSON")?;
+    if !value["error"].is_null() {
+        return Err("OpenRouter returned an error; details suppressed".into());
+    }
+    let choices = value["choices"].as_array().ok_or("missing model choices")?;
+    if choices.len() != 1 {
+        return Err("expected exactly one model choice".into());
+    }
+    let choice = &choices[0];
+    if !choice["error"].is_null() || !choice["message"]["refusal"].is_null() {
+        return Err("model error or refusal".into());
+    }
+    let finish = choice["finish_reason"]
+        .as_str()
+        .ok_or("missing model finish reason")?;
+    if !["stop", "length"].contains(&finish) {
+        return Err("model did not complete normally".into());
+    }
+    let content = choice["message"]["content"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("model returned no text")?
+        .to_owned();
+    let cost = value
+        .pointer("/usage/cost")
+        .and_then(Value::as_f64)
+        .filter(|c| c.is_finite() && *c >= 0.0);
+    Ok(Reply {
+        content,
+        receipt: Receipt {
+            requested_model: requested.into(),
+            returned_model: value["model"]
+                .as_str()
+                .ok_or("missing returned model ID")?
+                .into(),
+            finish_reason: finish.into(),
+            reported_cost_usd: cost,
+            total_tokens: value.pointer("/usage/total_tokens").and_then(Value::as_u64),
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reply_requires_real_text_and_finish() {
+        for bad in [
+            "{}",
+            "not json",
+            r#"{"error":{"message":"secret"}}"#,
+            r#"{"choices":[]}"#,
+        ] {
+            assert!(parse_reply(bad, "a/b").is_err());
+        }
+        let value = json!({"model":"actual/model","choices":[{"finish_reason":"length","message":{"content":"partial"}}],"usage":{"cost":0.12,"total_tokens":12}});
+        let reply = parse_reply(&value.to_string(), "typesafe/jev-router").unwrap();
+        assert_eq!(reply.receipt.finish_reason, "length");
+        assert_eq!(reply.receipt.reported_cost_usd, Some(0.12));
+    }
+    #[test]
+    fn config_escaping_does_not_allow_new_directives() {
+        assert_eq!(quote("a\n\"b\\"), "\"a\\n\\\"b\\\\\"");
+    }
+    #[test]
+    fn model_ids_are_not_commands_or_urls() {
+        assert!(model_name("typesafe/jev-router"));
+        assert!(!model_name("a/b\nurl=evil"));
+        assert!(!model_name("$(exec)"));
+    }
+}

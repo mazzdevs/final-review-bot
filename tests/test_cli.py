@@ -1,0 +1,204 @@
+"""Offline black-box tests; no real credentials, network or paid models."""
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+BINARY = Path(os.environ.get("FRB_TEST_BINARY", ROOT / "target/debug/final-review-bot"))
+GH = r'''#!/usr/bin/env python3
+import json,sys
+mode=__MODE__
+a=sys.argv[1:]
+assert a[0]=='api'
+p=a[1]
+if '/compare/' in p:
+ print(json.dumps({'merge_base_commit':{'sha':('c' if mode=='base_ahead' else 'b')*40}}))
+elif '/pulls/' in p and '/files?' in p:
+ print(json.dumps([{'filename':'src/widget.ts','status':'added'},{'filename':'e2e/widget.test.ts','status':'added'}]))
+elif '/pulls/' in p and 'Accept: application/vnd.github.diff' in a:
+ print('diff --git a/src/widget.ts b/src/widget.ts\nnew file mode 100644\n@@ -0,0 +1 @@\n+export const enabled = true;\ndiff --git a/e2e/widget.test.ts b/e2e/widget.test.ts\nnew file mode 100644\n@@ -0,0 +1 @@\n+test("explicit ON", () => mockFlag("sample", true));')
+elif '/pulls/' in p:
+ print(json.dumps({'head':{'sha':'a'*40},'base':{'sha':'b'*40},'changed_files':3 if mode=='missing_file' else 2,'additions':2,'deletions':0,'body':'Green CI is an author claim.','title':'Synthetic feature'}))
+elif '/contents/adr/' in p:
+ if mode=='missing_rubric': sys.exit(1)
+ print('## Decision\nRequire explicit ON E2E injection and honest evidence, not a passive default. Every applicable coverage requirement must be demonstrated.\n## Example\nDO_NOT_LEAK_NEGATIVE_CASE')
+elif '/contents/src/widget.ts?' in p:
+ print('export const enabled = true;' * (12000 if mode=='large_source' else 1))
+elif '/contents/e2e/widget.test.ts?' in p:
+ print('test("explicit ON", () => mockFlag("sample", true));')
+else: sys.exit(1)
+'''
+CURL = r'''#!/usr/bin/env python3
+import json,os,sys
+mode=__MODE__
+assert sys.argv[1:]==['--disable','--config','-']
+assert 'OPENROUTER_API_KEY' not in os.environ and 'GH_TOKEN' not in os.environ
+config=sys.stdin.read()
+assert 'fake-openrouter-key-not-a-credential' in config
+assert 'https://openrouter.ai/api/v1/chat/completions' in config
+assert 'proto = "=https"' in config
+assert len(config)<16384
+line=next(s for s in config.splitlines() if s.startswith('data-binary = '))
+filename=json.loads(line[len('data-binary = '):])
+assert filename.startswith('@')
+assert os.stat(filename[1:]).st_mode & 0o777 == 0o600
+with open(filename[1:]) as f: body=json.load(f)
+user=json.loads(body['messages'][1]['content'])
+assert 'DO_NOT_LEAK_NEGATIVE_CASE' not in json.dumps(user)
+assert 'TOP_SECRET_EVAL_EXPECTATION' not in json.dumps(user)
+trace=__TRACE__
+with open(trace,'a') as f: f.write(json.dumps({'model':body['model'],'judge':'response_format' in body})+'\n')
+if mode=='http': print('{"error":"do not echo raw server body"}\n429'); sys.exit(0)
+if 'response_format' not in body:
+ content='src/widget.ts enables the new behavior for this synthetic feature.\ne2e/widget.test.ts explicitly mocks the flag before testing the behavior.\nThe assertions inspect outcomes without claiming any actual test execution.'
+ if mode=='short': content='Only a short explanation exists here.'
+ finish='length' if mode=='summary_length' else 'stop'
+else:
+ s=next(x for x in user['evidence']['sources'] if x['kind']=='head_source' and x['path'].startswith('e2e/'))
+ failed=mode=='fail' or (mode=='eval' and user['evidence']['prs'][0]['reference']['number']==1)
+ findings=[{'criterion':c,'status':'missing' if failed and i==0 else 'met','explanation':'The provided pinned source establishes this criterion for the synthetic test.','evidence':[] if failed and i==0 else [{'source':s['id'],'quote':s['content'].strip()}]} for i,c in enumerate(user['criteria'])]
+ grade={'verdict':'fail' if failed else 'pass','score':2 if failed else 9,'reasoning':'These pinned snippets support the independent synthetic review outcome.','findings':findings,'gaps':['Explicit ON verification missing'] if failed else []}
+ if mode=='bad_quote': grade['findings'][0]['evidence'][0]['quote']='This quotation was invented and is absent.'
+ if mode=='bad_score': grade['score']=11
+ if mode=='extra_field': grade['auto_approve']=True
+ content=json.dumps(grade)
+ finish='length' if mode=='judge_length' else 'stop'
+print(json.dumps({'model':body['model'],'choices':[{'finish_reason':finish,'message':{'content':content}}],'usage':{'cost':0.001,'total_tokens':80}})+'\n200')
+'''
+
+
+class Cli(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="frb-test-", dir=os.environ.get("TMPDIR", str(Path.home())))
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        self.bin = self.home / "bin"
+        self.bin.mkdir()
+        self.trace = self.home / "trace.jsonl"
+        self.env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.home),
+                    "OPENROUTER_API_KEY": "fake-openrouter-key-not-a-credential",
+                    "GH_TOKEN": "fake-github-key-not-a-credential",
+                    "PI_PROVIDER": "openrouter", "PI_MODEL": "synthetic/explainer"}
+
+    def scripts(self, mode):
+        for name, script in [("gh", GH), ("curl", CURL)]:
+            path = self.bin / name
+            path.write_text(script.replace("__MODE__", repr(mode)).replace("__TRACE__", repr(str(self.trace))))
+            path.chmod(0o700)
+
+    def run_cli(self, *args):
+        return subprocess.run([str(BINARY), *args], env=self.env, capture_output=True, text=True, timeout=15)
+
+    def review(self, mode="pass", *extra):
+        self.scripts(mode)
+        return self.run_cli("run", "--pr", "synthetic/example#1", "--out-dir", str(self.home / "out"),
+                            "--min-lines", "3", "--max-calls", "2", *extra)
+
+    def calls(self):
+        return [json.loads(line) for line in self.trace.read_text().splitlines()] if self.trace.exists() else []
+
+    def test_help_and_workflow_need_no_credentials(self):
+        self.env = {"PATH": "/usr/bin:/bin"}
+        for args in [("--help",), ("--version",), ("workflow",), ("run", "--help")]:
+            self.assertEqual(self.run_cli(*args).returncode, 0)
+
+    def test_complete_workflow_and_private_artifacts(self):
+        result = self.review()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([r["judge"] for r in self.calls()], [False, True])
+        self.assertEqual(stat.S_IMODE((self.home / "out").stat().st_mode), 0o700)
+        for path in (self.home / "out").iterdir():
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        report = json.loads((self.home / "out/report.json").read_text())["report"]
+        self.assertEqual(report["outcome"], "pass")
+        self.assertEqual(report["tasks"][0]["meaningful_lines"], 3)
+        self.assertNotIn(self.env["OPENROUTER_API_KEY"], result.stdout + result.stderr)
+
+    def test_large_prompts_do_not_use_an_oversized_curl_config_line(self):
+        result = self.review("large_source")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = self.home / "out/call-01-request.json"
+        self.assertGreater(payload.stat().st_size, 300000)
+        config = 'url = "https://openrouter.ai/api/v1/chat/completions"\ndata-binary = ' + json.dumps('@' + str(payload)) + '\n'
+        parsed = subprocess.run(['curl', '--disable', '--config', '-', '--version'], input=config,
+                                text=True, capture_output=True, env={'PATH': '/usr/bin:/bin'}, timeout=5)
+        self.assertEqual(parsed.returncode, 0, parsed.stderr)
+
+    def test_negative_is_failed_review_not_operational_success(self):
+        result = self.review("fail")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["outcome"], "fail")
+
+    def test_bad_quotes_scores_schema_and_truncated_judges_fail_closed(self):
+        for mode in ["bad_quote", "bad_score", "extra_field", "judge_length"]:
+            with self.subTest(mode=mode):
+                # Each invocation needs a fresh output directory.
+                self.scripts(mode)
+                result = self.run_cli("run", "--pr", "synthetic/example#1", "--out-dir", str(self.home / mode), "--min-lines", "3")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["outcome"], "error")
+
+    def test_short_or_truncated_summary_never_reaches_judge(self):
+        for mode in ["short", "summary_length"]:
+            self.scripts(mode)
+            self.trace.unlink(missing_ok=True)
+            result = self.run_cli("run", "--pr", "synthetic/example#1", "--out-dir", str(self.home / mode), "--min-lines", "3", "--max-calls", "2")
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertTrue(all(not call["judge"] for call in self.calls()))
+
+    def test_http_failure_no_automatic_retry_or_raw_error_echo(self):
+        result = self.review("http")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertNotIn("do not echo raw server body", result.stdout + result.stderr)
+
+    def test_missing_files_and_rubric_fail_before_spend(self):
+        for mode in ["missing_file", "missing_rubric"]:
+            self.scripts(mode)
+            result = self.run_cli("run", "--pr", "synthetic/example#1", "--out-dir", str(self.home / mode), "--min-lines", "3")
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(self.calls(), [])
+
+    def test_merge_base_is_not_assumed_to_be_base_branch_tip(self):
+        result = self.review("base_ahead")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        evidence = json.loads((self.home / "out/evidence.json").read_text())
+        self.assertEqual(evidence["prs"][0]["base"], "c" * 40)
+        self.assertEqual(evidence["prs"][0]["base_branch_head"], "b" * 40)
+
+    def test_wrong_head_stops_before_spend(self):
+        result = self.review("pass", "--expect-head", "c" * 40)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(self.calls(), [])
+
+    def test_existing_directory_is_not_overwritten(self):
+        (self.home / "out").mkdir()
+        result = self.review()
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(self.calls(), [])
+
+    def test_no_implicit_model_mapping_or_blank_credentials(self):
+        self.env["PI_PROVIDER"] = "other-provider"
+        result = self.review()
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(self.calls(), [])
+
+    def test_expected_eval_labels_are_not_model_input(self):
+        self.scripts("eval")
+        cases = {"version": 1, "cases": [
+            {"id": "TOP_SECRET_EVAL_EXPECTATION_1", "prs": ["synthetic/example#1"], "heads": ["a" * 40], "expected": "fail", "max_score": 3},
+            {"id": "TOP_SECRET_EVAL_EXPECTATION_2", "prs": ["synthetic/example#2"], "heads": ["a" * 40], "expected": "pass", "min_score": 8}]}
+        path = self.home / "cases.json"
+        path.write_text(json.dumps(cases))
+        result = self.run_cli("eval", "--cases", str(path), "--out-dir", str(self.home / "out"), "--min-lines", "3", "--max-calls", "4")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(json.loads(result.stdout)["all_matched"])
+        self.assertEqual(len(self.calls()), 4)
+
+
+if __name__ == "__main__":
+    unittest.main()
