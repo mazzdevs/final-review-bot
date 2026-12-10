@@ -151,6 +151,28 @@ pub struct Evidence {
 
 impl Evidence {
     pub fn snapshot(refs: &[PrRef], contexts: &[String]) -> Result<Self> {
+        let contexts = contexts
+            .iter()
+            .map(|value| {
+                let (scope, path) = match value.split_once("::") {
+                    Some((scope, path)) => {
+                        if !valid_repo(scope)
+                            || !refs.iter().any(|r| r.repo.eq_ignore_ascii_case(scope))
+                        {
+                            return Err(
+                                "context scope must name a selected PR repository".to_string()
+                            );
+                        }
+                        (Some(scope), path)
+                    }
+                    None => (None, value.as_str()),
+                };
+                if !safe_path(path) {
+                    return Err("unsafe explicit context path".to_string());
+                }
+                Ok((scope, path))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut result = Self { prs: Vec::new(), sources: Vec::new(), limitations: vec![
             "No tests or reviewed code were executed. A test's source is not a test execution record.".into(),
             "Only changed files, their base versions and explicitly requested context paths were retrieved; absence from this packet does not prove absence elsewhere in the repository.".into(),
@@ -245,9 +267,11 @@ impl Evidence {
                 }
                 result.check_size()?;
             }
-            for path in contexts {
-                result.add_file(&reference.repo, &head, path, "context_source")?;
-                result.check_size()?;
+            for (scope, path) in &contexts {
+                if scope.is_none_or(|repo| repo.eq_ignore_ascii_case(&reference.repo)) {
+                    result.add_file(&reference.repo, &head, path, "context_source")?;
+                    result.check_size()?;
+                }
             }
             let again = api(&endpoint)?;
             if text(&again, "/head/sha")? != head || text(&again, "/base/sha")? != base_branch_head

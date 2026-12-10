@@ -1,8 +1,8 @@
 use crate::evidence::{Evidence, Source};
 use crate::{digest, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Coverage {
     pub source: String,
     pub full_sha256: String,
@@ -11,18 +11,18 @@ pub struct Coverage {
     pub omitted_lines: usize,
     pub selection: String,
 }
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Window {
     pub excerpt: String,
     pub first_line: usize,
     pub last_line: usize,
 }
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChangedTest {
     pub path: String,
     pub title: String,
 }
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Packet {
     pub evidence: Evidence,
     pub coverage: Vec<Coverage>,
@@ -323,7 +323,14 @@ mod tests {
             .sources
             .iter()
             .all(|s| !s.content.contains("source line 150 ")));
-        let raw=serde_json::json!({"verdict":"pass","score":9,"reasoning":"A sufficiently detailed independent reason.","findings":[{"criterion":"flag","status":"met","explanation":"The cited source supposedly establishes this criterion.","evidence":[{"source":p.evidence.sources[0].id,"quote":"source line 150 with real content"}]}],"gaps":[]}).to_string();
-        assert!(crate::workflow::Grade::parse(&raw, &["flag".into()], 8, &p.evidence).is_err());
+        let raw=serde_json::json!({"verdict":"pass","score":9,"reasoning":"A sufficiently detailed independent reason.","findings":[{"criterion":"flag","status":"met","explanation":"The cited source supposedly establishes this criterion.","summary_quotes":["The summary claims explicit flag coverage."],"evidence":[{"source":p.evidence.sources[0].id,"quote":"source line 150 with real content"}]}],"gaps":[]}).to_string();
+        assert!(crate::workflow::Grade::parse(
+            &raw,
+            &["flag".into()],
+            8,
+            &p.evidence,
+            "The summary claims explicit flag coverage."
+        )
+        .is_err());
     }
 }

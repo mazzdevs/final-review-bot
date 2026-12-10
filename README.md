@@ -66,7 +66,7 @@ A PR set shares one explanation and its judges. Without `--pr`, `gh pr view` dis
 
 Explanation-model precedence: `--summary-model`, `FINAL_REVIEW_MODEL`, then `PI_MODEL` **only with `PI_PROVIDER=openrouter`**. No silent model/provider substitution. Each judge has its own explicit JSON model.
 
-Unchanged tests/harnesses require repeated `--context-path PATH`; explicit context is sent completely or refused as too large. For different repos with different context paths, use separate runs. `--expect-head SHA` pins each PR in the same order. A moving or unexpected head fails before model calls.
+Unchanged tests/harnesses require repeated `--context-path PATH`; explicit context is sent completely or refused as too large. In a multi-repo PR set use `--context-path 'example-org/frontend::e2e/fixtures/flags.ts'` to scope a file to that repository; unscoped paths apply to every selected repository. An unknown repository scope is rejected before spending. `--expect-head SHA` pins each PR in the same order. A moving or unexpected head fails before model calls.
 
 ## Sub-$0.50 cost design—not a billing guarantee
 
@@ -80,7 +80,7 @@ Reservations are not refunded because a call happened to be cheap. Reported cost
 
 **This is estimated admission, not a provider-enforced financial cap.** Token estimates, changing rates or unknown routing charges can still cause an overrun. Do not claim a measured sub-$0.50 bill from a dry run. A run that cannot fit the plan is refused before its next paid request; split the PR set or reduce explicit context instead of silently changing models or omitting changes.
 
-The default output limits are 3,000 explanation tokens and 1,500 judge tokens. Compact reports still cover individual changed tests: setup, mocks, action, assertions and limitations. Static added JS/TS titles must appear, but dynamic/parameterized/other-language tests are not universally inventoried. The old proportional line quota and `--min-lines` option are removed. Truncated/incomplete output is an error, not an excuse for another paid call.
+The default output limits are 3,000 explanation tokens and 1,800 judge tokens. Compact reports still cover individual changed tests: setup, mocks, action, assertions and limitations. Static added JS/TS titles must appear, but dynamic/parameterized/other-language tests are not universally inventoried. The old proportional line quota and `--min-lines` option are removed. Truncated/incomplete output is an error, not an excuse for another paid call.
 
 ## JSON workflow and private ADR
 
@@ -95,7 +95,7 @@ The bundled rubric is pinned in the owner's private `mazzdevs/mazzdevs-swe-prefe
 
 The bundled judge packet is LD/E2E-focused. Other policies may need additional explicit context. Default-on loops and unit mocks do not establish flag-ON E2E coverage. Shared initialization needs ambient load, untouched dirty/Save state and navigation coverage; explicit OFF evidence matters where compatibility is claimed. Existing pinned tests can suffice; a new test file is not inherently required.
 
-Verdicts: `pass`, `fail`, `insufficient`, `not_applicable`. Passing criteria need exact visible head/context quotations; the explanation and PR description are not source proof. Grades remain advisory, not execution records, human approval or merge readiness. Omitted necessary context should produce `insufficient`, not a guessed pass.
+Verdicts: `pass`, `fail`, `insufficient`, `not_applicable`. Passing criteria need exact visible head/context quotations **and exact quotations of the explanation claims being assessed**. Both are checked locally; invented summary/source quotations or a met finding without a claim link are rejected. The explanation and PR description are not source proof. Grades remain advisory, not execution records, human approval or merge readiness. Omitted necessary context should produce `insufficient`, not a guessed pass.
 
 ## Privacy and artifacts
 
@@ -105,9 +105,21 @@ Fresh **0700** directories under `$HOME/.local/state/final-review-bot/`, **0600*
 - `explanation-packet.json`, `judge-packet.json`: excerpts and full local omission manifests;
 - `cost-plan.json`: planned calls, prices/assumptions, estimates and existing reservations;
 - `explain.md`, rubric provenance, raw judge JSON and validated `report.json`;
-- per-call request/start/receipt files and executable/workflow hash manifest.
+- per-call request/start/receipt files and executable/workflow hash manifest;
+- `events.jsonl`: timestamped, sequenced journal written and synced as stages/requests/receipts/validations complete, not reconstructed after the run;
+- `evidence.md`: per-criterion findings, linked explanation claims, exact source quotations, pinned GitHub line links, rubric provenance, gaps and non-execution caveats. Evaluation roots also link each case report.
 
 `--out-dir` must be new. Never commit real evidence, private ADRs or reports. API credentials travel to curl on stdin, not argv/files; large request bodies use separate private files. HTTPS endpoint is fixed, redirects disabled, response/time/size bounds applied, and current environment credential values screened. This is not a universal secret scanner or a guarantee against model prompt injection.
+
+Watch a running invocation with `tail -f "$RUN_DIR/events.jsonl"`. Events reference private request/receipt artifacts and contain stage/cost/validation metadata, not raw prompts, authorization headers or provider error bodies. Once finished, open `$RUN_DIR/evidence.md`; failed/planned runs explicitly say when no judge verdict was accepted. Journaling begins once the fresh artifact directory exists, so an earlier argument/auth/output-directory error may have no journal.
+
+Render a saved run without any network/model calls:
+
+```sh
+cargo run --locked --example render_evidence -- "$HOME/private/existing-run"
+```
+
+This creates a new `evidence.md` and refuses to overwrite one. Historical responses lacking summary links are marked legacy and never acquire invented claim quotations or retrospective events. Exact quotes/hashes establish artifact consistency, not formal semantic proof or browser execution. Full prompts and raw responses remain separate private artifacts.
 
 Use `--timeout-seconds 900` for slow requests (30–1800; default 300). A timeout can still be billed and is never automatically retried.
 

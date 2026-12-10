@@ -29,11 +29,14 @@ fn main() -> Result<()> {
     private_dir(directory)?;
     let flow = Workflow::parse(workflow::DEFAULT)?;
     let mut router = Router::from_env(flow.tasks.len(), cost::DEFAULT_BUDGET, 300, true)?;
+    router.start_journal(directory)?;
     let report = workflow::execute(&flow, &evidence, &args[2], directory, &mut router);
     save_json(
         &directory.join("report.json"),
         &json!({"report":report,"meter":router.meter,"snapshot_replay":true,"paid_calls_disabled":true}),
     )?;
+    final_review_bot::report::existing(directory)?;
+    router.event("run_completed",json!({"snapshot_replay":true,"outcome":report.outcome,"error":report.error,"meter":router.meter}))?;
     println!(
         "{}",
         json!({"outcome":report.outcome,"error":report.error,"artifacts":directory,"model_calls":router.meter.calls})

@@ -1,7 +1,9 @@
 pub mod cost;
 pub mod evidence;
+pub mod journal;
 pub mod model;
 pub mod packet;
+pub mod report;
 pub mod workflow;
 
 use serde::{Deserialize, Serialize};

@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
-const HELP:&str="final-review-bot 0.1.0\n\n  run [--pr OWNER/REPO#N ...] [options]\n  eval --cases PRIVATE.json [options]\n  workflow                         print the bundled JSON workflow\n\nOptions:\n  --workflow FILE                  alternate JSON workflow\n  --summary-model PROVIDER/MODEL    otherwise FINAL_REVIEW_MODEL, then PI_MODEL\n                                   (PI_MODEL requires PI_PROVIDER=openrouter)\n  --context-path PATH              extra pinned repo file, repeatable\n  --expect-head SHA                one pinned head per --pr, in the same order\n  --out-dir NEW_DIRECTORY          private, must not exist\n  --max-calls N                    maximum paid calls (normally two per case)\n  --budget-usd AMOUNT              estimated reservation budget, at most $0.49\n                                   (default $0.49); NOT a guaranteed billing cap\n  --dry-run                       build packets/cost plan; no paid calls or key needed\n  --timeout-seconds N              30–1800 per model request (default 300)\n\nRequires installed gh, curl, timeout and sha256sum; OPENROUTER_API_KEY and\nGitHub authentication via gh (GH_TOKEN/GITHUB_TOKEN in Flux). Reads GitHub,\nnever writes PRs/flags or executes reviewed code. Artifacts are private.\nRun exits: 0 pass/not-applicable, 1 failed review, 2 operational/incomplete,\n3 insufficient evidence. Eval exits 0 only when every expected label matches.\n";
+const HELP:&str="final-review-bot 0.1.0\n\n  run [--pr OWNER/REPO#N ...] [options]\n  eval --cases PRIVATE.json [options]\n  workflow                         print the bundled JSON workflow\n\nOptions:\n  --workflow FILE                  alternate JSON workflow\n  --summary-model PROVIDER/MODEL    otherwise FINAL_REVIEW_MODEL, then PI_MODEL\n                                   (PI_MODEL requires PI_PROVIDER=openrouter)\n  --context-path [OWNER/REPO::]PATH extra pinned repo file, repeatable\n  --expect-head SHA                one pinned head per --pr, in the same order\n  --out-dir NEW_DIRECTORY          private, must not exist\n  --max-calls N                    maximum paid calls (normally two per case)\n  --budget-usd AMOUNT              estimated reservation budget, at most $0.49\n                                   (default $0.49); NOT a guaranteed billing cap\n  --dry-run                       build packets/cost plan; no paid calls or key needed\n  --timeout-seconds N              30–1800 per model request (default 300)\n\nRequires installed gh, curl, timeout and sha256sum; OPENROUTER_API_KEY and\nGitHub authentication via gh (GH_TOKEN/GITHUB_TOKEN in Flux). Reads GitHub,\nnever writes PRs/flags or executes reviewed code. Artifacts are private.\nRun exits: 0 pass/not-applicable, 1 failed review, 2 operational/incomplete,\n3 insufficient evidence. Eval exits 0 only when every expected label matches.\n";
 
 #[derive(Default)]
 struct Options {
@@ -177,7 +177,12 @@ fn run_one(
     dir: &Path,
     router: &mut Router,
 ) -> Result<RunReport> {
+    router.event(
+        "snapshot_started",
+        json!({"prs":inputs.refs,"context_paths":inputs.contexts,"artifact_directory":dir}),
+    )?;
     let evidence = Evidence::snapshot(inputs.refs, inputs.contexts)?;
+    router.event("snapshot_completed",json!({"prs":evidence.prs,"sources":evidence.sources.len(),"source_bytes":evidence.sources.iter().map(|s|s.content.len()).sum::<usize>()}))?;
     if !inputs.heads.is_empty()
         && evidence
             .prs
@@ -193,6 +198,8 @@ fn run_one(
         &dir.join("report.json"),
         &json!({"report":report,"meter_cumulative":router.meter,"spending_target_is_not_a_billing_cap":true}),
     )?;
+    let rendered = final_review_bot::report::existing(dir)?;
+    router.event("evidence_report_written",json!({"path":rendered,"outcome":report.outcome,"accepted_judges":report.tasks.iter().filter(|t|t.grade.is_some()).count()}))?;
     Ok(report)
 }
 fn manifest(dir: &Path, workflow_json: &str) -> Result<()> {
@@ -242,6 +249,7 @@ fn invoke(opts: Options) -> Result<i32> {
         };
         let refs = validate_refs(&prs, &opts.heads)?;
         private_dir(&dir)?;
+        router.start_journal(&dir)?;
         manifest(&dir, &text)?;
         match run_one(
             &flow,
@@ -255,9 +263,13 @@ fn invoke(opts: Options) -> Result<i32> {
             &mut router,
         ) {
             Ok(report) => {
+                router.event(
+                    "run_completed",
+                    json!({"outcome":report.outcome,"error":report.error,"meter":router.meter}),
+                )?;
                 println!(
                     "{}",
-                    json!({"outcome":report.outcome,"artifacts":dir,"dry_run":opts.dry_run,"estimated_cost_usd":report.estimated_cost_usd,"model_calls":router.meter.calls,"reported_cost_usd":router.meter.reported_cost_usd,"unpriced_calls":router.meter.unpriced_calls})
+                    json!({"outcome":report.outcome,"artifacts":dir,"events":dir.join("events.jsonl"),"evidence_report":dir.join("evidence.md"),"dry_run":opts.dry_run,"estimated_cost_usd":report.estimated_cost_usd,"model_calls":router.meter.calls,"reported_cost_usd":router.meter.reported_cost_usd,"unpriced_calls":router.meter.unpriced_calls})
                 );
                 Ok(match report.outcome.as_str() {
                     "pass" | "not_applicable" | "planned" => 0,
@@ -267,6 +279,7 @@ fn invoke(opts: Options) -> Result<i32> {
                 })
             }
             Err(error) => {
+                router.event("run_failed", json!({"error":error,"meter":router.meter}))?;
                 save_json(
                     &dir.join("error.json"),
                     &json!({"error":error,"meter":router.meter}),
@@ -309,12 +322,17 @@ fn invoke(opts: Options) -> Result<i32> {
             validate_refs(&case.prs, &case.heads)?;
         }
         private_dir(&dir)?;
+        router.start_journal(&dir)?;
         manifest(&dir, &text)?;
         let mut outcomes = Vec::new();
         let mut all_match = true;
         for case in cases.cases {
             let subdir = dir.join(&case.id);
             private_dir(&subdir)?;
+            router.event(
+                "case_started",
+                json!({"case":case.id,"artifact_directory":subdir}),
+            )?;
             let refs = validate_refs(&case.prs, &case.heads)?;
             match run_one(
                 &flow,
@@ -346,12 +364,14 @@ fn invoke(opts: Options) -> Result<i32> {
                                             .is_none_or(|max| grade.score.is_some_and(|s| s <= max))
                                 }));
                     all_match &= matched;
+                    router.event("case_completed",json!({"case":case.id,"outcome":report.outcome,"error":report.error,"dry_run":opts.dry_run}))?;
                     outcomes.push(json!({"case":case.id,"expected":case.expected,"actual":report.outcome,"matched":if opts.dry_run { None } else { Some(matched) },"error":report.error,"grades":grades}));
                     if report.error.is_some() {
                         break;
                     }
                 }
                 Err(error) => {
+                    router.event("case_failed", json!({"case":case.id,"error":error}))?;
                     save_json(&subdir.join("error.json"), &json!({"error":error}))?;
                     outcomes.push(json!({"case":case.id,"matched":false,"error":error}));
                     all_match = false;
@@ -361,6 +381,8 @@ fn invoke(opts: Options) -> Result<i32> {
         }
         let report = json!({"all_matched":if opts.dry_run { None } else { Some(all_match) },"all_planned":if opts.dry_run { Some(all_match) } else { None },"dry_run":opts.dry_run,"cases":outcomes,"meter":router.meter,"budget_is_estimate_not_billing_cap":true});
         save_json(&dir.join("eval.json"), &report)?;
+        final_review_bot::report::eval_index(&dir, &outcomes)?;
+        router.event("run_completed",json!({"evaluation":true,"dry_run":opts.dry_run,"all_matched":if opts.dry_run {None}else{Some(all_match)},"meter":router.meter}))?;
         println!(
             "{}",
             json!({"all_matched":if opts.dry_run { None } else { Some(all_match) },"all_planned":if opts.dry_run { Some(all_match) } else { None },"artifacts":dir,"model_calls":router.meter.calls,"reported_cost_usd":router.meter.reported_cost_usd,"unpriced_calls":router.meter.unpriced_calls})

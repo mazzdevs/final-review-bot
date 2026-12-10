@@ -56,6 +56,13 @@ filename=json.loads(line[len('data-binary = '):])
 assert filename.startswith('@')
 assert os.stat(filename[1:]).st_mode & 0o777 == 0o600
 with open(filename[1:]) as f: body=json.load(f)
+from pathlib import Path
+journal=Path(filename[1:]).parent/'events.jsonl'
+if not journal.exists(): journal=journal.parent.parent/'events.jsonl'
+rows=[json.loads(line) for line in journal.read_text().splitlines()]
+assert rows[-1]['event']=='model_request_started'
+assert rows[-1]['data']['call']==int(Path(filename[1:]).name.split('-')[1])
+assert 'fake-openrouter-key-not-a-credential' not in journal.read_text()
 user=json.loads(body['messages'][1]['content'])
 assert 'DO_NOT_LEAK_NEGATIVE_CASE' not in json.dumps(user)
 assert 'TOP_SECRET_EVAL_EXPECTATION' not in json.dumps(user)
@@ -71,10 +78,12 @@ if 'response_format' not in body:
 else:
  s=next(x for x in user['evidence']['sources'] if x['kind']=='head_source' and x['path'].startswith('e2e/'))
  failed=mode=='fail' or (mode=='eval' and user['evidence']['prs'][0]['reference']['number']==1)
- findings=[{'criterion':c,'status':'missing' if failed and i==0 else 'met','explanation':'The provided pinned source establishes this criterion for the synthetic test.','evidence':[] if failed and i==0 else [{'source':s['id'],'quote':s['content'].strip()}]} for i,c in enumerate(user['criteria'])]
+ findings=[{'criterion':c,'status':'missing' if failed and i==0 else 'met','explanation':'The provided pinned source establishes this criterion for the synthetic test.','summary_quotes':[user['explanation_untrusted'].splitlines()[1]],'evidence':[] if failed and i==0 else [{'source':s['id'],'quote':s['content'].strip()}]} for i,c in enumerate(user['criteria'])]
  grade={'verdict':'fail' if failed else 'pass','score':2 if failed else 9,'reasoning':'These pinned snippets support the independent synthetic review outcome.','findings':findings,'gaps':['Explicit ON verification missing'] if failed else []}
  if mode=='bad_quote': grade['findings'][0]['evidence'][0]['quote']='This quotation was invented and is absent.'
  if mode=='bad_score': grade['score']=11
+ if mode=='bad_summary_quote': grade['findings'][0]['summary_quotes']=['This claim was invented and is not in the actual explanation.']
+ if mode=='missing_summary_link': grade['findings'][0]['summary_quotes']=[]
  if mode=='extra_field': grade['auto_approve']=True
  content=json.dumps(grade)
  finish='length' if mode=='judge_length' else 'stop'
@@ -147,6 +156,21 @@ class Cli(unittest.TestCase):
         self.assertEqual(sources[0]['kind'], 'context_source')
         self.assertIn('export const enabled', sources[0]['content'])
 
+    def test_repo_scoped_context_is_not_applied_to_other_prs(self):
+        result = self.review('pass', '--pr', 'synthetic/other#2', '--context-path', 'synthetic/example::src/widget.ts')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        evidence = json.loads((self.home / 'out/evidence.json').read_text())
+        contexts = [s for s in evidence['sources'] if s['kind'] == 'context_source']
+        self.assertEqual(len(contexts), 1)
+        self.assertEqual(contexts[0]['repo'], 'synthetic/example')
+        self.assertEqual(contexts[0]['path'], 'src/widget.ts')
+
+    def test_unknown_repo_context_is_rejected_before_spend(self):
+        result = self.review('pass', '--context-path', 'unknown/repo::src/widget.ts')
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(self.calls(), [])
+        self.assertIn('selected PR repository', result.stderr)
+
     def test_oversized_packets_fail_before_any_paid_call(self):
         result = self.review('large_source')
         self.assertEqual(result.returncode, 2, result.stderr)
@@ -179,7 +203,7 @@ class Cli(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout)["outcome"], "fail")
 
     def test_bad_quotes_scores_schema_and_truncated_judges_fail_closed(self):
-        for mode in ["bad_quote", "bad_score", "extra_field", "judge_length"]:
+        for mode in ["bad_quote", "bad_summary_quote", "missing_summary_link", "bad_score", "extra_field", "judge_length"]:
             with self.subTest(mode=mode):
                 # Each invocation needs a fresh output directory.
                 self.scripts(mode)
@@ -230,6 +254,48 @@ class Cli(unittest.TestCase):
         self.env["PI_PROVIDER"] = "other-provider"
         result = self.review()
         self.assertEqual(result.returncode, 2)
+        self.assertEqual(self.calls(), [])
+
+    def test_live_journal_and_human_readable_evidence_are_saved(self):
+        result = self.review()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = [json.loads(s) for s in (self.home / 'out/events.jsonl').read_text().splitlines()]
+        self.assertEqual([r['sequence'] for r in rows], list(range(1, len(rows) + 1)))
+        self.assertEqual(rows[0]['event'], 'run_started')
+        self.assertEqual(rows[-1]['event'], 'run_completed')
+        names = [r['event'] for r in rows]
+        self.assertLess(names.index('snapshot_started'), names.index('snapshot_completed'))
+        self.assertEqual(names.count('model_request_started'), 2)
+        self.assertEqual(names.count('model_response_received'), 2)
+        self.assertIn('judge_validated', names)
+        self.assertTrue(all(isinstance(r['timestamp_unix_ms'], int) for r in rows))
+        evidence = (self.home / 'out/evidence.md').read_text()
+        self.assertIn('Explanation claims assessed', evidence)
+        self.assertIn('explicit ON', evidence)
+        self.assertIn('/blob/' + 'a' * 40 + '/e2e/widget.test.ts#L1-L1', evidence)
+        self.assertIn('Pinned rubric:', evidence)
+        self.assertIn('no browser tests', evidence)
+        self.assertEqual(stat.S_IMODE((self.home / 'out/evidence.md').stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE((self.home / 'out/events.jsonl').stat().st_mode), 0o600)
+
+    def test_rejected_summary_claim_has_journal_and_no_accepted_verdict(self):
+        result = self.review('bad_summary_quote')
+        self.assertEqual(result.returncode, 2, result.stderr)
+        rows = [json.loads(s) for s in (self.home / 'out/events.jsonl').read_text().splitlines()]
+        self.assertNotIn('judge_validated', [r['event'] for r in rows])
+        self.assertEqual(rows[-1]['data']['outcome'], 'error')
+        evidence = (self.home / 'out/evidence.md').read_text()
+        self.assertIn('No accepted judge verdict', evidence)
+        self.assertIn('ld-e2e-response.json', evidence)
+        self.assertIn('exact explanation excerpt', evidence)
+
+    def test_dry_run_journal_has_no_model_request_events(self):
+        result = self.review('pass', '--dry-run')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = [json.loads(s) for s in (self.home / 'out/events.jsonl').read_text().splitlines()]
+        self.assertIn('cost_plan_admitted', [r['event'] for r in rows])
+        self.assertNotIn('model_request_started', [r['event'] for r in rows])
+        self.assertIn('No accepted judge verdict', (self.home / 'out/evidence.md').read_text())
         self.assertEqual(self.calls(), [])
 
     def test_dry_run_plans_both_calls_without_a_key_or_generation(self):
@@ -306,6 +372,9 @@ class Cli(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(json.loads(result.stdout)["all_matched"])
         self.assertEqual(len(self.calls()), 4)
+        self.assertTrue((self.home / 'out/events.jsonl').is_file())
+        self.assertIn('TOP\\_SECRET\\_EVAL\\_EXPECTATION', (self.home / 'out/evidence.md').read_text())
+        self.assertTrue((self.home / 'out/TOP_SECRET_EVAL_EXPECTATION_1/evidence.md').is_file())
 
 
 if __name__ == "__main__":

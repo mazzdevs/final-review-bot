@@ -41,6 +41,7 @@ pub struct Router {
     pub dry_run: bool,
     catalog: Option<Value>,
     prices: HashMap<String, Price>,
+    journal: Option<crate::journal::Journal>,
 }
 
 pub fn model_name(value: &str) -> bool {
@@ -111,7 +112,21 @@ impl Router {
             dry_run,
             catalog: None,
             prices: HashMap::new(),
+            journal: None,
         })
+    }
+    pub fn start_journal(&mut self, directory: &Path) -> Result<()> {
+        if self.journal.is_some() {
+            return Err("run journal already started".into());
+        }
+        self.journal = Some(crate::journal::Journal::create(directory)?);
+        self.event("run_started",json!({"tool_version":env!("CARGO_PKG_VERSION"),"dry_run":self.dry_run,"budget_usd":self.budget_target,"max_calls":self.max_calls,"source_inspection_only":true}))
+    }
+    pub fn event(&mut self, name: &str, data: Value) -> Result<()> {
+        match &mut self.journal {
+            Some(journal) => journal.record(name, data),
+            None => Ok(()),
+        }
     }
     pub fn estimate(
         &mut self,
@@ -125,7 +140,9 @@ impl Router {
         }
         if !self.prices.contains_key(model) {
             if self.catalog.is_none() {
+                self.event("price_lookup_started", json!({"paid":false}))?;
                 self.catalog = Some(cost::catalog()?);
+                self.event("price_lookup_completed", json!({"paid":false}))?;
             }
             let price =
                 Price::from_catalog(self.catalog.as_ref().ok_or("missing price catalog")?, model)?;
@@ -172,8 +189,8 @@ impl Router {
                     "verdict":{"type":"string","enum":["pass","fail","insufficient","not_applicable"]},
                     "score":{"anyOf":[{"type":"integer","minimum":0,"maximum":10},{"type":"null"}]},
                     "reasoning":{"type":"string"},"gaps":{"type":"array","items":{"type":"string"}},
-                    "findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["criterion","status","explanation","evidence"],"properties":{
-                        "criterion":{"type":"string"},"status":{"type":"string","enum":["met","missing","unknown","not_applicable"]},"explanation":{"type":"string"},
+                    "findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["criterion","status","explanation","evidence","summary_quotes"],"properties":{
+                        "criterion":{"type":"string"},"status":{"type":"string","enum":["met","missing","unknown","not_applicable"]},"explanation":{"type":"string"},"summary_quotes":{"type":"array","items":{"type":"string"}},
                         "evidence":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["source","quote"],"properties":{"source":{"type":"string"},"quote":{"type":"string"}}}}
                     }}}
                 }
@@ -197,8 +214,18 @@ impl Router {
         if let Some(path) = std::env::var_os("PATH") {
             command.env("PATH", path);
         }
+        self.event("model_request_started",json!({"call":number,"requested_model":model,"estimate":estimate,"committed_usd":self.meter.committed_usd,"timeout_seconds":self.timeout_seconds,"request_file":directory.join(format!("call-{number:02}-request.json")),"structured_grade":structured}))?;
         self.meter.unpriced_calls += 1;
-        let bytes = capture(&mut command, Some(config.as_bytes()), MAX_BYTES)?;
+        let bytes = match capture(&mut command, Some(config.as_bytes()), MAX_BYTES) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.event(
+                    "model_request_failed",
+                    json!({"call":number,"error":error,"billing_unknown":true}),
+                )?;
+                return Err(error);
+            }
+        };
         let raw = String::from_utf8(bytes).map_err(|_| "OpenRouter response is not UTF-8")?;
         let (payload, code) = raw
             .trim_end()
@@ -225,6 +252,7 @@ impl Router {
             &directory.join(format!("call-{number:02}-receipt.json")),
             &reply.receipt,
         )?;
+        self.event("model_response_received",json!({"call":number,"receipt":reply.receipt,"receipt_file":directory.join(format!("call-{number:02}-receipt.json")),"committed_usd":self.meter.committed_usd}))?;
         credential_check(&reply.content)?;
         if reply.receipt.reported_cost_usd.is_none()
             || self.meter.committed_usd > self.budget_target + 1e-9

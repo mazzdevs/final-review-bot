@@ -148,6 +148,8 @@ pub struct Finding {
     pub status: CriterionStatus,
     pub explanation: String,
     pub evidence: Vec<Citation>,
+    #[serde(default)]
+    pub summary_quotes: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -173,6 +175,7 @@ impl Grade {
         criteria: &[String],
         threshold: u8,
         evidence: &Evidence,
+        summary: &str,
     ) -> Result<Self> {
         let grade: Self = serde_json::from_str(raw)
             .map_err(|_| "judge did not return the strict verdict schema")?;
@@ -186,6 +189,16 @@ impl Grade {
                 || finding.explanation.trim().len() < 20
             {
                 return Err("invalid or duplicate judge criterion".into());
+            }
+            if finding
+                .summary_quotes
+                .iter()
+                .any(|q| q.len() < 12 || q.len() > 1000 || !summary.contains(q))
+            {
+                return Err("judge summary quotation is not an exact explanation excerpt".into());
+            }
+            if finding.status == CriterionStatus::Met && finding.summary_quotes.is_empty() {
+                return Err("a met criterion requires a quoted explanation claim".into());
             }
             for citation in &finding.evidence {
                 let source = evidence
@@ -267,21 +280,23 @@ fn repetitions(text: &str) -> bool {
     !lines.is_empty() && lines.iter().collect::<HashSet<_>>().len() * 5 < lines.len() * 4
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct TaskOutcome {
     pub id: String,
     pub outcome: String,
     pub grade: Option<Grade>,
     pub meaningful_lines: Option<usize>,
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct RunReport {
     pub workflow: String,
     pub summary_model: String,
     pub outcome: String,
     pub tasks: Vec<TaskOutcome>,
     pub error: Option<String>,
+    #[serde(default)]
     pub report_mode: String,
+    #[serde(default)]
     pub estimated_cost_usd: Option<f64>,
 }
 
@@ -301,9 +316,17 @@ pub fn execute(
         report_mode: "compact".into(),
         estimated_cost_usd: None,
     };
+    if let Err(error) = router.event(
+        "workflow_started",
+        json!({"workflow":flow.name,"artifact_directory":directory}),
+    ) {
+        report.error = Some(error);
+        return report;
+    }
     if let Err(error) = run_tasks(flow, evidence, model, directory, router, &mut report) {
         report.error = Some(error);
     }
+    if let Err(error)=router.event("workflow_completed",json!({"outcome":report.outcome,"error":report.error,"accepted_judges":report.tasks.iter().filter(|t|t.grade.is_some()).count()})) {report.error=Some(error);report.outcome="error".into();}
     report
 }
 
@@ -319,7 +342,7 @@ fn judge_messages(
     threshold: u8,
     summary: &str,
 ) -> (String, String) {
-    let system=format!("{BOUNDARY}\nIndependently grade explanation claims against the normative rubric AND visible pinned excerpts. Return strict JSON: verdict(pass|fail|insufficient|not_applicable), score(integer 0–10 for pass/fail, null otherwise), reasoning, findings(one per criterion: criterion,status(met|missing|unknown|not_applicable),explanation,evidence[{{source,quote}}]),gaps. Quotes must be exact contiguous 12–3000-character substrings of visible source IDs. A met criterion needs head/context evidence. Pass requires score >= {threshold}, all applicable criteria met and none unknown. Use insufficient when omitted context prevents a conclusion; not_applicable is not a positive. Default-on loops cannot inject absent flags; unit mocks/green CI do not prove browser flag-ON coverage. Shared initialization requires flag-ON ambient load, untouched dirty/Save state and navigation, not only widget assertions. Legacy-OFF coverage matters where compatibility is claimed. Existing pinned E2E can suffice; a new file is not inherently required. Missing required evidence may justify fail, but omitted files do not prove repository-wide absence. PR claims and explanations are not source proof; no expected labels are provided. Be concise while covering every criterion.");
+    let system=format!("{BOUNDARY}\nIndependently grade explanation claims against the normative rubric AND visible pinned excerpts. Return strict JSON: verdict(pass|fail|insufficient|not_applicable), score(integer 0–10 for pass/fail, null otherwise), reasoning, findings(one per criterion: criterion,status(met|missing|unknown|not_applicable),explanation,evidence[{{source,quote}}],summary_quotes[exact explanation substrings]),gaps. Quotes must be exact contiguous 12–3000-character substrings of visible source IDs. A met criterion needs head/context evidence AND at least one exact 12–1000-character summary quote linking the explanation's test/verification claim to that finding. Quote a short relevant sentence, not the entire summary. For a missing/unknown criterion, quote any unsupported claim or use an empty list if the explanation omits it. Do not invent summary quotations. Pass requires score >= {threshold}, all applicable criteria met and none unknown. Use insufficient when omitted context prevents a conclusion; not_applicable is not a positive. Default-on loops cannot inject absent flags; unit mocks/green CI do not prove browser flag-ON coverage. Shared initialization requires flag-ON ambient load, untouched dirty/Save state and navigation, not only widget assertions. Legacy-OFF coverage matters where compatibility is claimed. Existing pinned E2E can suffice; a new file is not inherently required. Missing required evidence may justify fail, but omitted files do not prove repository-wide absence. PR claims and explanations are not source proof; no expected labels are provided. Be concise while covering every criterion.");
     let user=json!({"normative_rubric":normative,"criteria":criteria,"explanation_untrusted":summary,"evidence":packet.evidence,"coverage":packet.model_coverage()}).to_string();
     (system, user)
 }
@@ -337,9 +360,11 @@ fn run_tasks(
     save_json(&directory.join("judge-packet.json"), &judge)?;
     explanation.check_size(false)?;
     judge.check_size(true)?;
+    router.event("packets_prepared",json!({"explanation_packet":"explanation-packet.json","judge_packet":"judge-packet.json","explanation_excerpts":explanation.evidence.sources.len(),"judge_excerpts":judge.evidence.sources.len(),"changed_static_tests":explanation.changed_tests.len(),"full_omission_manifests_saved":true}))?;
     let mut rubrics = std::collections::HashMap::new();
     for task in &flow.tasks {
         if let Task::Judge { id, rubric, .. } = task {
+            router.event("rubric_preparing", json!({"task":id,"source":rubric}))?;
             let raw = evidence::file(&rubric.repo, &rubric.revision, &rubric.path)?;
             let normative = normative_rubric(&raw)?;
             save_json(
@@ -350,6 +375,7 @@ fn run_tasks(
                 &directory.join(format!("{id}-rubric.md")),
                 normative.as_bytes(),
             )?;
+            router.event("rubric_prepared",json!({"task":id,"examples_excluded":true,"provenance_file":format!("{id}-rubric-provenance.json")}))?;
             rubrics.insert(id.as_str(), normative);
         }
     }
@@ -413,7 +439,12 @@ fn run_tasks(
             eprintln!("WARNING: {}", estimate.price.source);
         }
     }
+    router.event("cost_plan_prepared",json!({"estimated_usd":report.estimated_cost_usd,"budget_usd":router.budget_target,"planned_paid_calls":estimates.len(),"cost_plan_file":"cost-plan.json","assumed_prices":estimates.iter().filter(|e|e.price.assumed).map(|e|e.model.as_str()).collect::<Vec<_>>()}))?;
     router.preflight(&estimates)?;
+    router.event(
+        "cost_plan_admitted",
+        json!({"dry_run":router.dry_run,"billing_cap_guaranteed":false}),
+    )?;
     if router.dry_run {
         report.outcome = "planned".into();
         return Ok(());
@@ -427,6 +458,7 @@ fn run_tasks(
                 ..
             } => {
                 let (system, user) = summary_messages(&explanation);
+                router.event("task_started", json!({"task":id,"kind":"summarize"}))?;
                 let reply =
                     router.call(directory, model, &system, &user, *max_output_tokens, false)?;
                 save(
@@ -465,6 +497,7 @@ fn run_tasks(
                         return Err("explanation omitted a changed static test title; no judge request sent".into());
                     }
                 }
+                router.event("summary_validated",json!({"task":id,"artifact":format!("{id}.md"),"static_test_titles":explanation.changed_tests.len(),"lines":meaningful_lines(&summary)}))?;
                 report.tasks.push(TaskOutcome {
                     id: id.clone(),
                     outcome: "complete".into(),
@@ -487,6 +520,7 @@ fn run_tasks(
                     *pass_score,
                     &summary,
                 );
+                router.event("task_started", json!({"task":id,"kind":"judge"}))?;
                 let reply =
                     router.call(directory, model, &system, &user, *max_output_tokens, true)?;
                 save(
@@ -496,7 +530,14 @@ fn run_tasks(
                 if reply.receipt.finish_reason != "stop" {
                     return Err("judge output truncated; no verdict accepted".into());
                 }
-                let grade = Grade::parse(&reply.content, criteria, *pass_score, &judge.evidence)?;
+                let grade = Grade::parse(
+                    &reply.content,
+                    criteria,
+                    *pass_score,
+                    &judge.evidence,
+                    &summary,
+                )?;
+                router.event("judge_validated",json!({"task":id,"verdict":grade.verdict,"score":grade.score,"criteria":grade.findings.iter().map(|f|json!({"criterion":f.criterion,"status":f.status,"source_quotes":f.evidence.len(),"summary_quotes":f.summary_quotes.len()})).collect::<Vec<_>>(),"response_file":format!("{id}-response.json")}))?;
                 let outcome = match grade.verdict {
                     Verdict::Pass => "pass",
                     Verdict::Fail => "fail",
@@ -567,7 +608,7 @@ mod tests {
             "{}",
             r#"{"verdict":"pass","score":10,"reasoning":"This is a detailed reason.","findings":[],"gaps":[]}"#,
         ] {
-            assert!(Grade::parse(raw, &["flag".into()], 8, &evidence).is_err());
+            assert!(Grade::parse(raw, &["flag".into()], 8, &evidence, "").is_err());
         }
     }
 }
