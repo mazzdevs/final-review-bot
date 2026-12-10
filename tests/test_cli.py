@@ -42,6 +42,7 @@ assert 'fake-openrouter-key-not-a-credential' in config
 assert 'https://openrouter.ai/api/v1/chat/completions' in config
 assert 'proto = "=https"' in config
 assert len(config)<16384
+assert 'max-time = 900' in config if mode=='timeout_override' else 'max-time = 300' in config
 line=next(s for s in config.splitlines() if s.startswith('data-binary = '))
 filename=json.loads(line[len('data-binary = '):])
 assert filename.startswith('@')
@@ -53,6 +54,7 @@ assert 'TOP_SECRET_EVAL_EXPECTATION' not in json.dumps(user)
 trace=__TRACE__
 with open(trace,'a') as f: f.write(json.dumps({'model':body['model'],'judge':'response_format' in body})+'\n')
 if mode=='http': print('{"error":"do not echo raw server body"}\n429'); sys.exit(0)
+if mode=='network_timeout': sys.exit(28)
 if 'response_format' not in body:
  content='src/widget.ts enables the new behavior for this synthetic feature.\ne2e/widget.test.ts explicitly mocks the flag before testing the behavior.\nThe assertions inspect outcomes without claiming any actual test execution.'
  if mode=='short': content='Only a short explanation exists here.'
@@ -127,6 +129,25 @@ class Cli(unittest.TestCase):
         parsed = subprocess.run(['curl', '--disable', '--config', '-', '--version'], input=config,
                                 text=True, capture_output=True, env={'PATH': '/usr/bin:/bin'}, timeout=5)
         self.assertEqual(parsed.returncode, 0, parsed.stderr)
+
+    def test_timeout_override_is_validated_passed_and_recorded(self):
+        result = self.review('timeout_override', '--timeout-seconds', '900')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        started = json.loads((self.home / 'out/call-01-started.json').read_text())
+        self.assertEqual(started['timeout_seconds'], 900)
+        for args in [('29',), ('1801',), ('bad',), ('300', '--timeout-seconds', '600')]:
+            invalid = self.run_cli('run', '--timeout-seconds', *args)
+            self.assertEqual(invalid.returncode, 2)
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_failed_request_records_unknown_billing_and_safe_exit_status(self):
+        result = self.review('network_timeout')
+        self.assertEqual(result.returncode, 2, result.stderr)
+        report = json.loads((self.home / 'out/report.json').read_text())
+        self.assertIn('exit status: 28', report['report']['error'])
+        self.assertEqual(report['meter_cumulative']['unpriced_calls'], 1)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertNotIn(self.env['OPENROUTER_API_KEY'], json.dumps(report))
 
     def test_negative_is_failed_review_not_operational_success(self):
         result = self.review("fail")

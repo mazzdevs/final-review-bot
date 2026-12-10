@@ -90,12 +90,9 @@ pub fn capture(command: &mut Command, input: Option<&[u8]>, limit: usize) -> Res
         let _ = child.wait();
         return Err("response read failed or exceeded limit; no automatic retry".into());
     }
-    if !child
-        .wait()
-        .map_err(|_| "could not wait for executable")?
-        .success()
-    {
-        return Err("executable failed or timed out; no automatic retry; a model request may have been billed".into());
+    let status = child.wait().map_err(|_| "could not wait for executable")?;
+    if !status.success() {
+        return Err(format!("executable failed ({status}); no automatic retry; model billing, if applicable, may be unknown"));
     }
     Ok(bytes)
 }

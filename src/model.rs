@@ -33,6 +33,7 @@ pub struct Router {
     pub meter: Meter,
     pub max_calls: usize,
     pub budget_target: f64,
+    timeout_seconds: u64,
 }
 
 pub fn model_name(value: &str) -> bool {
@@ -68,9 +69,13 @@ fn quote(value: &str) -> String {
 }
 
 impl Router {
-    pub fn from_env(max_calls: usize, budget_target: f64) -> Result<Self> {
-        if !(1..=40).contains(&max_calls) || !budget_target.is_finite() || budget_target <= 0.0 {
-            return Err("invalid call limit or spending target".into());
+    pub fn from_env(max_calls: usize, budget_target: f64, timeout_seconds: u64) -> Result<Self> {
+        if !(1..=40).contains(&max_calls)
+            || !budget_target.is_finite()
+            || budget_target <= 0.0
+            || !(30..=1800).contains(&timeout_seconds)
+        {
+            return Err("invalid call limit, spending target or request timeout".into());
         }
         let key =
             std::env::var("OPENROUTER_API_KEY").map_err(|_| "OPENROUTER_API_KEY is required")?;
@@ -84,6 +89,7 @@ impl Router {
             meter: Meter::default(),
             max_calls,
             budget_target,
+            timeout_seconds,
         })
     }
     pub fn call(
@@ -125,13 +131,13 @@ impl Router {
         let number = self.meter.calls;
         save_json(
             &directory.join(format!("call-{number:02}-started.json")),
-            &json!({"model":model,"max_output_tokens":max_tokens,"automatic_retry":false,"billing_may_be_unknown_on_failure":true}),
+            &json!({"model":model,"max_output_tokens":max_tokens,"timeout_seconds":self.timeout_seconds,"automatic_retry":false,"billing_may_be_unknown_on_failure":true}),
         )?;
         let request_path = directory.join(format!("call-{number:02}-request.json"));
         save_json(&request_path, &body)?;
         let request_path = std::fs::canonicalize(request_path)
             .map_err(|_| "cannot resolve private request file")?;
-        let config = format!("url = {url}\nrequest = \"POST\"\nheader = {authorization}\nheader = \"Content-Type: application/json\"\ndata-binary = {body}\nconnect-timeout = 10\nmax-time = 300\nmax-filesize = {MAX_BYTES}\nproto = \"=https\"\nproto-redir = \"=https\"\ntlsv1.2\nsilent\nwrite-out = \"\\n%{{http_code}}\"\n", url=quote(ENDPOINT), authorization=quote(&format!("Authorization: Bearer {}",self.key)), body=quote(&format!("@{}",request_path.display())));
+        let config = format!("url = {url}\nrequest = \"POST\"\nheader = {authorization}\nheader = \"Content-Type: application/json\"\ndata-binary = {body}\nconnect-timeout = 10\nmax-time = {timeout}\nmax-filesize = {MAX_BYTES}\nproto = \"=https\"\nproto-redir = \"=https\"\ntlsv1.2\nsilent\nwrite-out = \"\\n%{{http_code}}\"\n", url=quote(ENDPOINT), authorization=quote(&format!("Authorization: Bearer {}",self.key)), body=quote(&format!("@{}",request_path.display())), timeout=self.timeout_seconds);
         let mut command = Command::new("curl");
         command.args(["--disable", "--config", "-"]).env_clear();
         if let Some(path) = std::env::var_os("PATH") {

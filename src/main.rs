@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
-const HELP:&str="final-review-bot 0.1.0\n\n  run [--pr OWNER/REPO#N ...] [options]\n  eval --cases PRIVATE.json [options]\n  workflow                         print the bundled JSON workflow\n\nOptions:\n  --workflow FILE                  alternate JSON workflow\n  --summary-model PROVIDER/MODEL    otherwise FINAL_REVIEW_MODEL, then PI_MODEL\n                                   (PI_MODEL requires PI_PROVIDER=openrouter)\n  --context-path PATH              extra pinned repo file, repeatable\n  --expect-head SHA                one pinned head per --pr, in the same order\n  --out-dir NEW_DIRECTORY          private, must not exist\n  --max-calls N                    1–40 calls across the entire invocation (default 12)\n  --budget-usd AMOUNT              stop before another call once reported cost\n                                   reaches this target (default 5); NOT a billing cap\n  --min-lines N                    explicit explanation-depth override (recorded)\n\nRequires installed gh, curl, timeout and sha256sum; OPENROUTER_API_KEY and\nGitHub authentication via gh (GH_TOKEN/GITHUB_TOKEN in Flux). Reads GitHub,\nnever writes PRs/flags or executes reviewed code. Artifacts are private.\nRun exits: 0 pass/not-applicable, 1 failed review, 2 operational/incomplete,\n3 insufficient evidence. Eval exits 0 only when every expected label matches.\n";
+const HELP:&str="final-review-bot 0.1.0\n\n  run [--pr OWNER/REPO#N ...] [options]\n  eval --cases PRIVATE.json [options]\n  workflow                         print the bundled JSON workflow\n\nOptions:\n  --workflow FILE                  alternate JSON workflow\n  --summary-model PROVIDER/MODEL    otherwise FINAL_REVIEW_MODEL, then PI_MODEL\n                                   (PI_MODEL requires PI_PROVIDER=openrouter)\n  --context-path PATH              extra pinned repo file, repeatable\n  --expect-head SHA                one pinned head per --pr, in the same order\n  --out-dir NEW_DIRECTORY          private, must not exist\n  --max-calls N                    1–40 calls across the entire invocation (default 12)\n  --budget-usd AMOUNT              stop before another call once reported cost\n                                   reaches this target (default 5); NOT a billing cap\n  --min-lines N                    explicit explanation-depth override (recorded)\n  --timeout-seconds N              30–1800 per model request (default 300)\n\nRequires installed gh, curl, timeout and sha256sum; OPENROUTER_API_KEY and\nGitHub authentication via gh (GH_TOKEN/GITHUB_TOKEN in Flux). Reads GitHub,\nnever writes PRs/flags or executes reviewed code. Artifacts are private.\nRun exits: 0 pass/not-applicable, 1 failed review, 2 operational/incomplete,\n3 insufficient evidence. Eval exits 0 only when every expected label matches.\n";
 
 #[derive(Default)]
 struct Options {
@@ -21,6 +21,7 @@ struct Options {
     min_lines: Option<usize>,
     max_calls: Option<usize>,
     budget: Option<f64>,
+    timeout_seconds: Option<u64>,
 }
 fn options(args: Vec<String>) -> Result<Options> {
     let mut iter = args.into_iter();
@@ -75,6 +76,15 @@ fn options(args: Vec<String>) -> Result<Options> {
                     return Err("duplicate --max-calls".into());
                 }
             }
+            "--timeout-seconds" => {
+                if out
+                    .timeout_seconds
+                    .replace(value.parse().map_err(|_| "invalid request timeout")?)
+                    .is_some()
+                {
+                    return Err("duplicate --timeout-seconds".into());
+                }
+            }
             "--budget-usd" => {
                 if out
                     .budget
@@ -86,6 +96,12 @@ fn options(args: Vec<String>) -> Result<Options> {
             }
             _ => return Err("unknown option; use --help".into()),
         }
+    }
+    if out
+        .timeout_seconds
+        .is_some_and(|n| !(30..=1800).contains(&n))
+    {
+        return Err("--timeout-seconds must be 30–1800".into());
     }
     if out.min_lines.is_some_and(|n| n == 0 || n > 10000) {
         return Err("--min-lines must be 1–10000".into());
@@ -201,7 +217,11 @@ fn invoke(opts: Options) -> Result<i32> {
     };
     let flow = Workflow::parse(&text)?;
     let model = summary_model(opts.model.as_deref())?;
-    let mut router = Router::from_env(opts.max_calls.unwrap_or(12), opts.budget.unwrap_or(5.0))?;
+    let mut router = Router::from_env(
+        opts.max_calls.unwrap_or(12),
+        opts.budget.unwrap_or(5.0),
+        opts.timeout_seconds.unwrap_or(300),
+    )?;
     let dir = opts.out.clone().map(Ok).unwrap_or_else(default_directory)?;
     if opts.command == "run" {
         let prs = if opts.prs.is_empty() {
