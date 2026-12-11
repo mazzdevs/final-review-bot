@@ -104,10 +104,10 @@ One private JSON file can drive a single Jev call that rates a PR against **ever
 ```sh
 final-review-bot run --workflow workflows/adr-standard.json \
   --standard "$HOME/private/adr-standard.json" --budget-usd 1.00 \
-  --pr example-org/app#123 --summary-model openai/gpt-4.1
+  --pr example-org/app#123 --summary-model google/gemini-3.8-flash
 ```
 
-The workflow's `adr_judge` task is the only judge and requires `--standard`; `--standard` is rejected for other workflows and for `eval`. The standard is schema-validated (`schema_version: 1`, `deny_unknown_fields`) and pinned to a source repository commit. Each ADR has an `id`, `slug`, `title`, `category`, pinned `source_path` + `source_sha256`, `requirements`, `pass_criteria`/`fail_criteria`, and `applicability`: `target_repos`, `artifact_types`, `file_globs`, `content_signals`, `applies_when`, `not_applicable_when`. Keep real standards outside this repository.
+The workflow's `adr_judge` task is the only judge and requires `--standard`; `--standard` is rejected for other workflows and for `eval`. The standard is schema-validated (`schema_version: 1`, `deny_unknown_fields`) and pinned to a source repository commit. Each ADR also has a `judging` block: optional `pass_score` override, `evidence_sources` (`diff`, `pr_description`, `context`) that a passing quotation must come from, and `blocking` (a non-blocking ADR is rated and reported but cannot fail the run). Each ADR has an `id`, `slug`, `title`, `category`, pinned `source_path` + `source_sha256`, `requirements`, `pass_criteria`/`fail_criteria`, and `applicability`: `target_repos`, `artifact_types`, `file_globs`, `content_signals`, `applies_when`, `not_applicable_when`. Keep real standards outside this repository.
 
 **Applicability is a hybrid.** Locally and deterministically, each ADR gets a hint (`adr-hints.json`) from structure only: artifact type must include `pull_request`, a target repository must match, a changed path must match a file glob (`*`, `**`, `?`), and, when `content_signals` exist, one must appear in the diff or PR description. Jev receives the hints and every ADR's full text, and its structured verdict is authoritative; each `adr-ratings.json` entry records `hint`, `hint_overridden`, and Jev's own one-sentence `applicability`. Pure Jev evaluation would make N/A irreproducible; pure deterministic gating would miss semantic conditions such as "new logic" or "metrics surface".
 

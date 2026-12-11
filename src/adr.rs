@@ -29,6 +29,29 @@ pub struct Applicability {
 }
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct Judging {
+    /// Overrides the workflow's pass score for this ADR.
+    pub pass_score: Option<u8>,
+    /// Sources a passing quotation must come from: `diff`, `pr_description` or `context`.
+    pub evidence_sources: Vec<String>,
+    /// A non-blocking ADR is rated and reported but cannot fail the run.
+    pub blocking: bool,
+}
+impl Judging {
+    fn kinds(&self) -> Vec<&'static str> {
+        self.evidence_sources
+            .iter()
+            .filter_map(|s| match s.as_str() {
+                "diff" => Some("diff"),
+                "pr_description" => Some("author_claim"),
+                "context" => Some("context_source"),
+                _ => None,
+            })
+            .collect()
+    }
+}
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Adr {
     pub id: String,
     pub slug: String,
@@ -39,6 +62,7 @@ pub struct Adr {
     pub source_path: String,
     pub source_sha256: String,
     pub applicability: Applicability,
+    pub judging: Judging,
     pub requirements: Vec<String>,
     pub pass_criteria: String,
     pub fail_criteria: String,
@@ -112,6 +136,12 @@ impl Standard {
                 || !bounded(&a.content_signals, 16, 80, true)
                 || !bounded(&a.applies_when, 8, 600, false)
                 || !bounded(&a.not_applicable_when, 8, 600, false)
+                || adr
+                    .judging
+                    .pass_score
+                    .is_some_and(|n| !(1..=10).contains(&n))
+                || adr.judging.evidence_sources.is_empty()
+                || adr.judging.kinds().len() != adr.judging.evidence_sources.len()
             {
                 return Err("invalid or duplicate ADR entry in standard".into());
             }
@@ -119,8 +149,8 @@ impl Standard {
         Ok(())
     }
     /// Only the fields Jev needs; provenance stays local.
-    pub fn model_view(&self) -> Vec<Value> {
-        self.adrs.iter().map(|a| json!({"id":a.id,"title":a.title,"category":a.category,"applicability":a.applicability,"requirements":a.requirements,"pass_criteria":a.pass_criteria,"fail_criteria":a.fail_criteria})).collect()
+    pub fn model_view(&self, default_pass_score: u8) -> Vec<Value> {
+        self.adrs.iter().map(|a| json!({"id":a.id,"title":a.title,"category":a.category,"applicability":a.applicability,"pass_score":a.judging.pass_score.unwrap_or(default_pass_score),"pass_evidence_sources":a.judging.evidence_sources,"requirements":a.requirements,"pass_criteria":a.pass_criteria,"fail_criteria":a.fail_criteria})).collect()
     }
 }
 
@@ -255,6 +285,8 @@ pub struct Rating {
     pub rating: Option<u8>,
     pub applicability: String,
     pub reason: String,
+    pub pass_score: u8,
+    pub blocking: bool,
     pub hint: Hint,
     pub hint_overridden: bool,
     pub evidence: Vec<Citation>,
@@ -266,6 +298,7 @@ pub struct Summary {
     pub not_applicable: usize,
     pub pass: usize,
     pub fail: usize,
+    pub blocking_fail: usize,
     pub insufficient: usize,
     pub rated: usize,
     pub mean_rating: Option<f64>,
@@ -333,17 +366,24 @@ impl Ratings {
                     return Err("judge citation is not an exact source excerpt".into());
                 }
             }
+            let pass_score = adr.judging.pass_score.unwrap_or(threshold);
+            let allowed = adr.judging.kinds();
+            let grounded = entry.evidence.iter().any(|c| {
+                shown
+                    .sources
+                    .iter()
+                    .any(|s| s.id == c.source && allowed.contains(&s.kind.as_str()))
+            });
             let valid = match entry.status {
                 Verdict::Pass => {
-                    entry.rating.is_some_and(|r| (threshold..=10).contains(&r))
-                        && !entry.evidence.is_empty()
+                    entry.rating.is_some_and(|r| (pass_score..=10).contains(&r)) && grounded
                 }
-                Verdict::Fail => entry.rating.is_some_and(|r| r < threshold),
+                Verdict::Fail => entry.rating.is_some_and(|r| r < pass_score),
                 Verdict::Insufficient | Verdict::NotApplicable => entry.rating.is_none(),
             };
             if !valid {
                 return Err(format!(
-                    "ADR {} has an inconsistent status, rating or missing pass evidence",
+                    "ADR {} has an inconsistent status, rating or pass evidence outside its allowed sources",
                     adr.id
                 ));
             }
@@ -352,6 +392,8 @@ impl Ratings {
                 slug: adr.slug.clone(),
                 title: adr.title.clone(),
                 category: adr.category.clone(),
+                pass_score,
+                blocking: adr.judging.blocking,
                 hint_overridden: hint.applicable == (entry.status == Verdict::NotApplicable),
                 hint: hint.clone(),
                 status: entry.status,
@@ -378,6 +420,10 @@ impl Ratings {
             applicable: adrs.len() - count(Verdict::NotApplicable),
             pass: count(Verdict::Pass),
             fail: count(Verdict::Fail),
+            blocking_fail: adrs
+                .iter()
+                .filter(|r| r.status == Verdict::Fail && r.blocking)
+                .count(),
             insufficient: count(Verdict::Insufficient),
             rated: rated.len(),
             mean_rating: (!rated.is_empty())
@@ -400,11 +446,11 @@ impl Ratings {
     }
     pub fn outcome(&self) -> &'static str {
         let s = &self.summary;
-        if s.fail > 0 {
+        if s.blocking_fail > 0 {
             "fail"
         } else if s.insufficient > 0 {
             "insufficient"
-        } else if s.pass > 0 {
+        } else if s.pass + s.fail > 0 {
             "pass"
         } else {
             "not_applicable"
@@ -434,6 +480,7 @@ mod tests {
         let adr = |id: &str, artifacts: &[&str], globs: &[&str], signals: &[&str]| {
             json!({"id":id,"slug":format!("slug-{id}"),"title":format!("Synthetic ADR {id}"),"category":"synthetic","status":"accepted","declared_repos":["all"],"source_path":format!("policies/{id}.md"),"source_sha256":"a".repeat(64),
             "applicability":{"target_repos":["*"],"artifact_types":artifacts,"file_globs":globs,"content_signals":signals,"applies_when":["synthetic"],"not_applicable_when":["synthetic"]},
+            "judging":{"pass_score":null,"evidence_sources":["diff"],"blocking":true},
             "requirements":["Synthetic requirement."],"pass_criteria":"met","fail_criteria":"unmet"})
         };
         serde_json::from_value(json!({"schema_version":1,"id":"synthetic","title":"Synthetic","source":{"repo":"o/policies","ref":"main","commit":"b".repeat(40)},
@@ -533,6 +580,37 @@ mod tests {
         assert!(ratings.adrs[2].rating.is_none());
         assert!(!ratings.adrs[0].hint_overridden && ratings.adrs[1].hint_overridden);
         assert!(!ratings.adrs[2].hint_overridden);
+    }
+    #[test]
+    fn per_adr_judging_controls_threshold_sources_and_blocking() {
+        let mut s = standard();
+        let h: Vec<_> = s
+            .adrs
+            .iter()
+            .map(|a| a.hint(&["o/r"], &["a.md"], ""))
+            .collect();
+        let run = |s: &Standard, rating: u8, status: &str| {
+            let na = |id: &str| entry(id, "not_applicable", json!(null), "");
+            let first = entry("1", status, json!(rating), "export const enabled = true;");
+            let raw = json!({"adrs":[first, na("2"), na("3")],"gaps":[]}).to_string();
+            Ratings::parse(&raw, s, &h, 8, &shown(), "j")
+        };
+        assert!(run(&s, 7, "pass").is_err());
+        s.adrs[0].judging.pass_score = Some(6);
+        assert_eq!(run(&s, 7, "pass").unwrap().adrs[0].pass_score, 6);
+        assert!(run(&s, 6, "fail").is_err());
+        s.adrs[0].judging.evidence_sources = vec!["pr_description".into()];
+        assert!(run(&s, 9, "pass").is_err());
+        s.adrs[0].judging.evidence_sources = vec!["diff".into()];
+        s.adrs[0].judging.blocking = false;
+        let advisory = run(&s, 3, "fail").unwrap();
+        assert_eq!(
+            (advisory.summary.fail, advisory.summary.blocking_fail),
+            (1, 0)
+        );
+        assert_eq!(advisory.outcome(), "pass");
+        s.adrs[0].judging.evidence_sources = vec!["other".into()];
+        assert!(s.validate().is_err());
     }
     #[test]
     fn inconsistent_or_ungrounded_ratings_are_rejected() {

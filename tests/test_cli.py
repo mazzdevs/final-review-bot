@@ -400,6 +400,7 @@ class Cli(unittest.TestCase):
             "declared_repos": ["all"], "source_path": f"policies/{i}.md", "source_sha256": "a" * 64,
             "applicability": {"target_repos": ["*"], "artifact_types": [artifact], "file_globs": globs,
                               "content_signals": [], "applies_when": ["synthetic"], "not_applicable_when": ["synthetic"]},
+            "judging": {"pass_score": None, "evidence_sources": ["diff"], "blocking": True},
             "requirements": ["Synthetic requirement."], "pass_criteria": "met", "fail_criteria": "unmet"}
         value = {"schema_version": 1, "id": "synthetic", "title": "Synthetic", "source": {"repo": "o/policies", "ref": "main", "commit": "b" * 40},
                  "adrs": [adr("A1", "pull_request", ["**"]), adr("A2", "pull_request", ["**/*.md"]), adr("A3", "jira_ec_ticket", ["**"])]}
