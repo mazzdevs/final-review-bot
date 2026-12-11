@@ -379,7 +379,7 @@ pub fn execute(
 }
 
 fn summary_messages(packet: &Packet) -> (String, String) {
-    let system=format!("{BOUNDARY}\nExplain the complete diff to a non-programmer in compact Markdown. Cover each changed file and each changed test individually: exact title, setup, mocks, action, assertions, failure conditions and what it does not prove. Use the static title inventory as a minimum, not a complete parser. Explain before/after behavior and inferred rationale without padding or a line quota. Trace shared initialization, dirty/Save/navigation and LD fallback/injection effects where relevant. Cite excerpt IDs and paths. Excerpts may omit dependencies: identify uncertainty, never invent context or executed results. Finish in this one response; no continuation call is available.");
+    let system=format!("{BOUNDARY}\nExplain the complete diff to a non-programmer in compact Markdown. Cover each changed file and each changed test individually, naming every changed file by its complete repository path exactly as in the diff (never a bare filename): exact title, setup, mocks, action, assertions, failure conditions and what it does not prove. Use the static title inventory as a minimum, not a complete parser. Explain before/after behavior and inferred rationale without padding or a line quota. Trace shared initialization, dirty/Save/navigation and LD fallback/injection effects where relevant. Cite excerpt IDs and paths. Excerpts may omit dependencies: identify uncertainty, never invent context or executed results. Finish in this one response; no continuation call is available.");
     let user=json!({"evidence":packet.evidence,"coverage":packet.model_coverage(),"changed_tests":packet.changed_tests}).to_string();
     (system, user)
 }
