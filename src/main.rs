@@ -1,5 +1,5 @@
 use final_review_bot::adr::Standard;
-use final_review_bot::evidence::{parse_pr, Evidence, PrRef};
+use final_review_bot::evidence::{parse_local_dir, parse_pr, Evidence, PrRef};
 use final_review_bot::model::{summary_model, Router};
 use final_review_bot::workflow::{self, RunReport, Verdict, Workflow};
 use final_review_bot::{digest, gh, private_dir, read_bounded, save, save_json, valid_sha, Result};
@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
-const HELP:&str="final-review-bot 0.1.0\n\n  run [--pr OWNER/REPO#N ...] [options]\n  eval --cases PRIVATE.json [options]\n  workflow                         print the bundled JSON workflow\n\nOptions:\n  --workflow FILE                  alternate JSON workflow\n  --standard FILE                  private ADR standard JSON; required by adr_judge workflows\n  --summary-model PROVIDER/MODEL    otherwise FINAL_REVIEW_MODEL, then PI_MODEL\n                                   (PI_MODEL requires PI_PROVIDER=openrouter)\n  --context-path [OWNER/REPO::]PATH extra pinned repo file, repeatable\n  --expect-head SHA                one pinned head per --pr, in the same order\n  --out-dir NEW_DIRECTORY          private, must not exist\n  --max-calls N                    maximum paid calls (normally two per case)\n  --budget-usd AMOUNT              estimated reservation budget, at most $1.00\n                                   (default $0.49); NOT a guaranteed billing cap\n  --dry-run                       build packets/cost plan; no paid calls or key needed\n  --timeout-seconds N              30–1800 per model request (default 300)\n\nRequires installed gh, curl, timeout and sha256sum; OPENROUTER_API_KEY and\nGitHub authentication via gh (GH_TOKEN/GITHUB_TOKEN in Flux). Reads GitHub,\nnever writes PRs/flags or executes reviewed code. Artifacts are private.\nRun exits: 0 pass/not-applicable, 1 failed review, 2 operational/incomplete,\n3 insufficient evidence. Eval exits 0 only when every expected label matches.\n";
+const HELP:&str="final-review-bot 0.1.0\n\n  run [--pr OWNER/REPO#N ...] [options]\n  eval --cases PRIVATE.json [options]\n  workflow                         print the bundled JSON workflow\n\nOptions:\n  --workflow FILE                  alternate JSON workflow\n  --standard FILE                  private ADR standard JSON; required by adr_judge workflows\n  --summary-model PROVIDER/MODEL    otherwise FINAL_REVIEW_MODEL, then PI_MODEL\n                                   (PI_MODEL requires PI_PROVIDER=openrouter)\n  --context-path [OWNER/REPO::]PATH extra pinned repo file, repeatable\n  --local-dir [OWNER/REPO=]PATH    overlay uncommitted local worktree on PR head\n  --expect-head SHA                one pinned head per --pr, in the same order\n  --out-dir NEW_DIRECTORY          private, must not exist\n  --max-calls N                    maximum paid calls (normally two per case)\n  --budget-usd AMOUNT              estimated reservation budget, at most $1.00\n                                   (default $0.49); NOT a guaranteed billing cap\n  --dry-run                       build packets/cost plan; no paid calls or key needed\n  --timeout-seconds N              30–1800 per model request (default 300)\n\nRequires installed gh, curl, timeout and sha256sum; OPENROUTER_API_KEY and\nGitHub authentication via gh (GH_TOKEN/GITHUB_TOKEN in Flux). Reads GitHub,\nnever writes PRs/flags or executes reviewed code. Artifacts are private.\nRun exits: 0 pass/not-applicable, 1 failed review, 2 operational/incomplete,\n3 insufficient evidence. Eval exits 0 only when every expected label matches.\n";
 
 #[derive(Default)]
 struct Options {
@@ -15,6 +15,7 @@ struct Options {
     prs: Vec<String>,
     heads: Vec<String>,
     contexts: Vec<String>,
+    local_dirs: Vec<String>,
     workflow: Option<PathBuf>,
     standard: Option<PathBuf>,
     cases: Option<PathBuf>,
@@ -47,6 +48,7 @@ fn options(args: Vec<String>) -> Result<Options> {
             "--pr" => out.prs.push(value),
             "--expect-head" => out.heads.push(value),
             "--context-path" => out.contexts.push(value),
+            "--local-dir" => out.local_dirs.push(value),
             "--workflow" => {
                 if out.workflow.replace(value.into()).is_some() {
                     return Err("duplicate --workflow".into());
@@ -118,7 +120,8 @@ fn options(args: Vec<String>) -> Result<Options> {
         && (out.cases.is_none()
             || !out.prs.is_empty()
             || !out.heads.is_empty()
-            || !out.contexts.is_empty())
+            || !out.contexts.is_empty()
+            || !out.local_dirs.is_empty())
     {
         return Err("eval requires --cases; PRs/heads/context belong in each case".into());
     }
@@ -180,6 +183,7 @@ struct PrInputs<'a> {
     refs: &'a [PrRef],
     heads: &'a [String],
     contexts: &'a [String],
+    local_dirs: &'a [(Option<String>, PathBuf)],
 }
 fn run_one(
     flow: &Workflow,
@@ -190,9 +194,9 @@ fn run_one(
 ) -> Result<RunReport> {
     router.event(
         "snapshot_started",
-        json!({"prs":inputs.refs,"context_paths":inputs.contexts,"artifact_directory":dir}),
+        json!({"prs":inputs.refs,"context_paths":inputs.contexts,"local_overlay":!inputs.local_dirs.is_empty(),"artifact_directory":dir}),
     )?;
-    let evidence = Evidence::snapshot(inputs.refs, inputs.contexts)?;
+    let evidence = Evidence::snapshot_with_local(inputs.refs, inputs.contexts, inputs.local_dirs)?;
     router.event("snapshot_completed",json!({"prs":evidence.prs,"sources":evidence.sources.len(),"source_bytes":evidence.sources.iter().map(|s|s.content.len()).sum::<usize>()}))?;
     if !inputs.heads.is_empty()
         && evidence
@@ -263,6 +267,11 @@ fn invoke(opts: Options) -> Result<i32> {
             opts.prs.clone()
         };
         let refs = validate_refs(&prs, &opts.heads)?;
+        let local_dirs: Vec<_> = opts
+            .local_dirs
+            .iter()
+            .map(|s| parse_local_dir(s))
+            .collect::<Result<_>>()?;
         private_dir(&dir)?;
         router.start_journal(&dir)?;
         manifest(&dir, &text)?;
@@ -273,6 +282,7 @@ fn invoke(opts: Options) -> Result<i32> {
                 refs: &refs,
                 heads: &opts.heads,
                 contexts: &opts.contexts,
+                local_dirs: &local_dirs,
             },
             &model,
             &dir,
@@ -357,6 +367,7 @@ fn invoke(opts: Options) -> Result<i32> {
                     refs: &refs,
                     heads: &case.heads,
                     contexts: &case.context_paths,
+                    local_dirs: &[],
                 },
                 &model,
                 &subdir,

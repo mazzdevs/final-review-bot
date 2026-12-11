@@ -254,6 +254,16 @@ pub fn write(
                         text(&source.id)
                     )
                     .unwrap();
+                } else if source.revision == "local-working-tree" {
+                    writeln!(
+                        out,
+                        "{}:{}–{} · source `{}` (uncommitted local overlay)\n",
+                        text(&source.path),
+                        first,
+                        last,
+                        text(&source.id)
+                    )
+                    .unwrap();
                 } else {
                     writeln!(
                         out,
