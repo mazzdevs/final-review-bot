@@ -1,166 +1,383 @@
 # final-review-bot
 
-A small Rust CLI for **compact, source-grounded PR explanations followed by independent Jev grading** inside Flux. Workflows are JSON, not executable scripts.
+> **An evidence-grounded AI code reviewer that has to show its receipts.**
 
-The default workflow makes **two paid calls**: one explanation, then one `typesafe/jev-router` ADR-0002 review. No explanation continuations, automatic retries, reviewed-code execution, test execution, flag changes or PR writes.
+`final-review-bot` is a lightweight Rust CLI (dependencies: `serde` and `serde_json` only) for reviewing GitHub pull requests—and optional unpushed local fixes—against written engineering standards.
 
-## Architecture
+Instead of asking one LLM *"does this look good?"*, it splits every review into **three distinct roles**:
+
+1. **Narrator (AI #1):** Reads the full diff and explains what changed, what the tests actually check, and what remains unproven.
+2. **Inspector (AI #2 via `typesafe/jev-router`):** Grades the explanation and code against either a single pinned rubric or a full multi-ADR JSON rulebook.
+3. **Fact-Checker (Local Rust CLI):** Verifies every code quote byte-for-byte against the real source files, enforces unscored `not_applicable` / `insufficient` rules, and rejects hallucinated or inconsistent output before showing you a verdict.
+
+**Quick links:** [Quickstart](#quickstart) · [How It Works](#how-it-works) · [Two Review Modes](#two-review-modes) · [JSON Rulebook Example](#adr-json-standard-input) · [JSON Scorecard Example](#adr-scorecard-output) · [CLI Reference](#cli-reference) · [Cost & Safety](#cost--safety-boundaries) · [Artifacts](#private-artifacts--debugging) · [Development](#development--testing)
+
+---
+
+## How It Works
 
 ```mermaid
 flowchart LR
-  GH[GitHub: pinned heads + merge bases] --> S[Complete private snapshot]
-  S --> P[Local task-specific excerpts]
-  P --> C[Whole-plan cost admission]
-  C --> E[One compact explanation]
-  E --> J[One Jev review + visible source]
+  PR["GitHub PR (+ optional --local-dir)"] --> SNAP["1. Private Snapshot<br/>pinned SHAs + hashes"]
+  SNAP --> PLAN["2. Free Cost Plan<br/>budget check before spend"]
+  PLAN --> EXP["3. AI #1: Narrator<br/>compact explanation"]
+  EXP --> JEV["4. AI #2: Jev Inspector<br/>structured JSON grade"]
+  JEV --> CHECK["5. Local Fact-Checker<br/>exact quote & schema check"]
+  CHECK --> OUT["6. Private Report<br/>evidence.md + JSON receipts"]
 ```
 
-- **Private snapshot:** complete diff, changed head/base files, explicit context, immutable revisions, hashes and completeness checks.
-- **Explanation packet:** complete diff, test setup headers, static added-test inventory and explicit context. Large unchanged contracts/registries and redundant before-files are not resent.
-- **Judge packet:** browser/LD/shared-state excerpts and explicit context, plus the compact explanation. It does not receive the full source snapshot or full diff.
-- **Provenance:** contiguous excerpts have original source revisions, content hashes and visible line ranges. Full omission inventories stay private; model inputs disclose head/context omissions and the selection limitations. A quotation must exist in an excerpt actually shown to the judge.
-- **Completeness limits:** all changed lines remain in the explanation's diff. Oversized packets fail before spending, not by silently dropping changes. Selected excerpts may omit dependencies; the model must disclose uncertainty rather than invent context or treat absence as proof.
+| Role | What it sees | What it produces | Why it is separate |
+| --- | --- | --- | --- |
+| **Narrator (AI #1)** | Complete diff, test setup headers, static added-test list, explicit `--context-path` files | `explain.md` — plain description of behavior, test coverage, and limits | Forces claims into the open without grading itself |
+| **Inspector (AI #2 · Jev)** | Untrusted explanation + visible code sources (`S1..SN`) + pinned rubric or ADR JSON standard | Structured JSON grades with exact source quotes | Evaluates against explicit team rules instead of generic impressions |
+| **Fact-Checker (Rust CLI)** | Raw JSON from Jev + the exact source excerpts sent to Jev | Validated `report.json`, `evidence.md`, and `adr-ratings.json` (or clean rejection) | Guarantees every quote exists word-for-word in real code and N/A rules stay unscored |
 
-## Build
+> [!IMPORTANT]
+> **Advisory source inspection only.** `final-review-bot` never executes your application or tests, never toggles feature flags, never posts PR comments, and never approves or merges pull requests. Workflows are strict JSON—not executable scripts.
 
-Linux/Flux prerequisites: Rust **1.89+**, installed `gh`, `curl`, GNU `timeout`, `sha256sum`, and GitHub authentication. Only `serde` and `serde_json` are Rust dependencies.
+---
+
+## Quickstart
+
+### Prerequisites
+
+- **Rust `1.89+`** (`cargo`, `rustc`)
+- **`gh`** (authenticated GitHub CLI), **`curl`**, GNU **`timeout`**, and **`sha256sum`**
+- **`OPENROUTER_API_KEY`** in the environment (only required for live paid runs; `--dry-run` needs no API key)
+
+### Build
 
 ```sh
 cargo build --release --locked
 ./target/release/final-review-bot --help
 ```
 
-Use Flux's existing `OPENROUTER_API_KEY` and `GH_TOKEN`/`GITHUB_TOKEN`. Never put credentials in arguments or workflows. The tool does not extract the GitHub token.
+### 1. Preview a review for free (`--dry-run`)
 
-## Preview without spending
+Builds the private source snapshot, packets, and **`cost-plan.json`** using unpaid GitHub reads and public OpenRouter pricing metadata. Cannot send paid model calls and returns `outcome: "planned"`.
 
 ```sh
-final-review-bot run --dry-run \
+./target/release/final-review-bot run --dry-run \
   --pr example-org/app#123 \
-  --summary-model openai/gpt-6.1-sol
+  --summary-model google/gemini-3.8-flash
 ```
 
-`--dry-run` builds private evidence packets and **`cost-plan.json`**, using unpaid GitHub reads and public model-price metadata. It needs no OpenRouter key, cannot dispatch model calls, and returns `planned`, not a review verdict. Dry-run evaluation never claims expected labels matched.
-
-For an existing private snapshot, verify its source hashes and plan without fetching the PR again:
+### 2. Review a PR (or a multi-repo PR set)
 
 ```sh
-cargo run --locked --example plan_snapshot -- \
-  "$HOME/private/evidence.json" "$HOME/private/new-plan" openai/gpt-6.1-sol
+# Single PR
+./target/release/final-review-bot run \
+  --pr example-org/app#123 \
+  --summary-model google/gemini-3.8-flash
+
+# Multi-repo PR set with repo-scoped context files
+./target/release/final-review-bot run \
+  --pr example-org/frontend#123 \
+  --pr example-org/backend#456 \
+  --context-path 'example-org/frontend::e2e/fixtures/flags.ts' \
+  --summary-model google/gemini-3.8-flash
 ```
 
-This example also disables paid dispatch; it may read the pinned rubric and public pricing metadata. It does not assert the historical PR head is still current.
+### 3. Check an uncommitted local fix before pushing (`--local-dir`)
 
-## Review a PR or set
+Overlay dirty tracked edits and untracked files from a local checkout onto a pinned PR head without making throwaway commits:
 
 ```sh
-final-review-bot run --pr example-org/app#123
-
-final-review-bot run \
-  --pr example-org/frontend#123 --pr example-org/backend#456 \
-  --summary-model openai/gpt-6.1-sol \
-  --context-path e2e/fixtures/flags.ts
+./target/release/final-review-bot run \
+  --pr example-org/app#123 \
+  --expect-head <40-char-pr-head-sha> \
+  --local-dir /path/to/local/checkout \
+  --summary-model google/gemini-3.8-flash
 ```
 
-A PR set shares one explanation and its judges. Without `--pr`, `gh pr view` discovers only the current Git checkout's PR—not every PR associated with Flux, private sessions or chat history.
+- Verifies the local checkout's `HEAD` matches the pinned PR head SHA and contains its merge-base commit before building the snapshot.
+- In a multi-repo PR set, scope each overlay with `--local-dir 'example-org/frontend=/path/to/checkout'`.
+- Overlaid lines are stamped `local-working-tree` and rendered in `evidence.md` with exact line numbers labeled `(uncommitted local overlay)`.
+- Rejected by `eval`.
 
-Explanation-model precedence: `--summary-model`, `FINAL_REVIEW_MODEL`, then `PI_MODEL` **only with `PI_PROVIDER=openrouter`**. No silent model/provider substitution. Each judge has its own explicit JSON model.
+### 4. Grade against a full multi-ADR JSON standard (`--standard`)
 
-Unchanged tests/harnesses require repeated `--context-path PATH`; explicit context is sent completely or refused as too large. In a multi-repo PR set use `--context-path 'example-org/frontend::e2e/fixtures/flags.ts'` to scope a file to that repository; unscoped paths apply to every selected repository. An unknown repository scope is rejected before spending. `--expect-head SHA` pins each PR in the same order. A moving or unexpected head fails before model calls.
-
-To review uncommitted/untracked local fixes on top of a PR without committing or pushing, pass `--local-dir PATH` (or `--local-dir 'example-org/frontend=PATH'` in a multi-repo PR set). The local checkout's `HEAD` must match the PR's pinned head SHA and contain its merge-base commit; local dirty/untracked edits are overlaid into the private snapshot and marked as `local-working-tree` in the evidence report. `--local-dir` is not accepted by `eval`.
-
-## Sub-$0.50 cost design—not a billing guarantee
-
-The invocation budget defaults to **$0.49**; `--budget-usd` may lower it or, for larger plans such as the ADR judge, raise it to at most $1.00. Evaluation cases share that budget.
-
-Before the first paid request, the bot estimates the entire explanation-plus-judges plan, including maximum explanation space in the judge input. Each actual request is checked again. Reservations include bounded output, a **25% margin**, and an input heuristic of **UTF-8 bytes / 3 +512 framing tokens**. Cache discounts are not assumed; eligible long-context pricing tiers are considered conservatively.
-
-**Jev's upfront routing price is unknown.** Its reservation explicitly assumes **$10/M input +$30/M output**, then applies the margin. This is a conservative planning assumption, **not a verified rate or upper bound**. The planner warns and records it; unknown prices are never treated as free. Other models need valid public price metadata.
-
-Reservations are not refunded because a call happened to be cheap. Reported costs above the reservation increase committed spend. Unknown actual billing or an unexpected overrun stops further requests and preserves the response privately.
-
-**This is estimated admission, not a provider-enforced financial cap.** Token estimates, changing rates or unknown routing charges can still cause an overrun. Do not claim a measured sub-$0.50 bill from a dry run. A run that cannot fit the plan is refused before its next paid request; split the PR set or reduce explicit context instead of silently changing models or omitting changes.
-
-The default output limits are 3,000 explanation tokens and 1,800 judge tokens. Compact reports still cover individual changed tests: setup, mocks, action, assertions and limitations. Static added JS/TS titles must appear, but dynamic/parameterized/other-language tests are not universally inventoried. The old proportional line quota and `--min-lines` option are removed. Truncated/incomplete output is an error, not an excuse for another paid call.
-
-## JSON workflow and private ADR
+Evaluate a PR against every ADR in a policy repository in **one** Jev call:
 
 ```sh
+./target/release/final-review-bot run \
+  --workflow workflows/adr-standard.json \
+  --standard /path/to/policies/standards/adrs.json \
+  --budget-usd 1.00 \
+  --pr example-org/app#123 \
+  --summary-model google/gemini-3.8-flash
+```
+
+> [!NOTE]
+> **Where Dutchie's Loyalty & Marketing ADR standard lives (for now):** [`GetDutchie/loyalty-marketing-policies/standards/adrs.json`](https://github.com/GetDutchie/loyalty-marketing-policies/blob/main/standards/adrs.json) (private repository), regenerated from its ADRs via `python3 standards/build_standard.py`. The CLI does not auto-fetch or discover private standards—check out that repository at `main` and pass `--standard <checkout>/standards/adrs.json`.
+
+---
+
+## Two Review Modes
+
+| | Mode 1 · Single Rubric (Default) | Mode 2 · Multi-ADR JSON Standard |
+| --- | --- | --- |
+| **Workflow file** | `workflows/final-review.json` | `workflows/adr-standard.json` |
+| **Required flag** | *(none — bundled default)* | `--standard <path/to/adrs.json>` |
+| **Judge task kind** | `judge` | `adr_judge` |
+| **What it checks** | 1 pinned Markdown rubric (default: ADR 0002 feature-flag E2E verification, 4 criteria) | Every ADR in the JSON standard (up to 64 ADRs) in a single structured Jev call |
+| **Judge packet contents** | Focused browser/flag/shared-state excerpts + explicit `--context-path` + explanation | Complete diff + PR description (`author_claim`) + explicit `--context-path` + explanation |
+| **Output limits** | 3,000 explain / 1,800 judge tokens | 6,000 explain / 8,000 judge tokens |
+| **Typical budget flag** | Default `$0.49` | `--budget-usd 1.00` (reserves ~$0.70 under assumed Jev pricing) |
+| **Outputs** | `evidence.md`, `report.json`, `events.jsonl`, receipts | All of the above **plus** `adr-hints.json` and `adr-ratings.json` |
+
+Inspect the bundled default workflow at any time without credentials:
+
+```sh
+./target/release/final-review-bot workflow
+```
+
+---
+
+## ADR JSON Standard (Input)
+
+One schema-validated JSON file (`schema_version: 1`, `deny_unknown_fields`) defines every ADR for `workflows/adr-standard.json`. Keep private team standards outside this public repository.
+
+```json
+{
+  "schema_version": 1,
+  "id": "example-team-adrs",
+  "title": "Example Engineering Standards",
+  "source": {
+    "repo": "example-org/policies",
+    "ref": "main",
+    "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "adrs": [
+    {
+      "id": "0002",
+      "slug": "explicit-flag-e2e",
+      "title": "Explicitly mock feature flags in E2E tests",
+      "category": "testing",
+      "status": "accepted",
+      "declared_repos": ["example-org/frontend"],
+      "source_path": "adrs/0002-explicit-flag-e2e.md",
+      "source_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "applicability": {
+        "target_repos": ["example-org/frontend"],
+        "artifact_types": ["pull_request"],
+        "file_globs": ["apps/web/**/*.ts", "apps/web/**/*.tsx"],
+        "content_signals": ["useFeatureFlag", "featureFlags"],
+        "applies_when": [
+          "PR adds or modifies behavior behind a feature flag"
+        ],
+        "not_applicable_when": [
+          "PR has no feature-flag changes or only touches documentation"
+        ]
+      },
+      "judging": {
+        "pass_score": 8,
+        "evidence_sources": ["diff", "context"],
+        "blocking": true
+      },
+      "requirements": [
+        "Browser E2E test explicitly enables the feature flag (true).",
+        "Untouched page stays clean with Save disabled and safe navigation.",
+        "Explicit flag-off (false) test covers legacy behavior when relevant."
+      ],
+      "pass_criteria": "All applicable checks are backed by exact code quotes.",
+      "fail_criteria": "Only unit mocks exist or a required E2E check is missing."
+    }
+  ]
+}
+```
+
+### How hybrid applicability works
+
+1. **Deterministic local hints (`adr-hints.json`):** Before calling Jev, the CLI evaluates structural filters locally: `artifact_types` must include `"pull_request"`, `target_repos` must match, a changed path must match `file_globs` (`*`, `**`, `?`), and when `content_signals` are present, at least one must appear in the diff or PR description.
+2. **Authoritative Jev verdict:** Jev receives both the local hints and every ADR's full text (`applies_when` / `not_applicable_when`). It can override a structural hint for semantic reasons (such as *"new business logic"*), and every entry in `adr-ratings.json` records `hint`, `hint_overridden`, and a one-sentence `applicability` explanation.
+
+### Per-ADR `judging` controls
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `pass_score` | `number \| null` | Optional per-ADR override of the workflow's default `pass_score` (0–10). |
+| `evidence_sources` | `string[]` | Where passing quotes must come from: `"diff"`, `"pr_description"` (`author_claim`), and/or `"context"`. |
+| `blocking` | `boolean` | When `false`, a failing ADR is still rated and reported in `adr-ratings.json`, but will **not** fail the overall run. |
+
+---
+
+## ADR Scorecard (Output)
+
+Multi-ADR runs write a separate `0600` **`adr-ratings.json`** file containing a summary plus **one record per ADR in the standard** (so `not_applicable` ADRs are always accounted for):
+
+```json
+{
+  "schema_version": 1,
+  "judge_model": "typesafe/jev-router",
+  "pass_score": 8,
+  "summary": {
+    "total": 3,
+    "applicable": 2,
+    "not_applicable": 1,
+    "pass": 1,
+    "fail": 1,
+    "blocking_fail": 1,
+    "insufficient": 0,
+    "rated": 2,
+    "mean_rating": 5.5,
+    "hint_overrides": 0,
+    "applicable_ids": ["0001", "0002"],
+    "not_applicable_ids": ["0003"]
+  },
+  "adrs": [
+    {
+      "id": "0001",
+      "status": "pass",
+      "rating": 9,
+      "applicability": "PR introduces a new rollout flag.",
+      "reason": "PR description documents rollout and rollback steps.",
+      "evidence": [
+        { "source": "S2", "quote": "Rollback: disable flag in control panel" }
+      ]
+    },
+    {
+      "id": "0002",
+      "status": "fail",
+      "rating": 2,
+      "applicability": "PR gates UI behavior behind a feature flag.",
+      "reason": "Only unit mocks are visible; no browser E2E flag-ON test.",
+      "evidence": [
+        { "source": "S1", "quote": "mockFlag.mockReturnValue(true);" }
+      ]
+    },
+    {
+      "id": "0003",
+      "status": "not_applicable",
+      "rating": null,
+      "applicability": "PR does not add database migrations.",
+      "reason": "No SQL or schema files were modified.",
+      "evidence": []
+    }
+  ]
+}
+```
+
+### Local validation enforced before accepting any verdict
+
+- **Exact quote verification:** Every quote in `evidence[]` must be an exact contiguous 12–3,000 character substring copied strictly from its cited visible source ID (`S1..SN`)—never invented and never copied from `explanation_untrusted`. (In single-rubric mode, explanation quotes belong strictly in `summary_quotes`.)
+- **Clean `not_applicable` / `insufficient` scoring:** `rating` **must** be `null` for `not_applicable` and `insufficient`, and both are excluded from `mean_rating` so irrelevant rules never inflate or penalize the score.
+- **Complete coverage & threshold consistency:** Every ADR/criterion must appear once with no unknown IDs, every `pass` must have `rating >= pass_score` with at least one quote from an allowed source, and every `fail` must have `rating < pass_score`.
+- **Fail closed, never retry:** Any schema error, broken quote, or inconsistent score rejects the response immediately with exit code `2`—no silent paid retries.
+
+---
+
+## CLI Reference
+
+### Commands
+
+```sh
+final-review-bot run [--pr OWNER/REPO#N ...] [options]
+final-review-bot eval --cases PRIVATE.json [options]
 final-review-bot workflow
-final-review-bot run --workflow workflows/final-review.json --pr example-org/app#123
 ```
 
-**Schema v2** supports one root `summarize` task and ordered `judge` tasks depending on it. The bundled workflow has one judge. IDs, dependencies, models, token limits, rubric SHAs and criteria are validated. Old schema-v1 continuation/line-quota fields are rejected. Additional judges consume the same budget and each make one call.
+Without `--pr`, `run` discovers only the current Git checkout's PR via `gh pr view`.
 
-The bundled rubric is pinned in the owner's private `mazzdevs/mazzdevs-swe-preferences` repository. Your `gh` identity needs access, or supply your own workflow/rubric. ADR text is fetched privately, never embedded in public source. Named `## Example` sections and everything after them are excluded to avoid leaking evaluation answers.
+### Options
 
-The bundled judge packet is LD/E2E-focused. Other policies may need additional explicit context. Default-on loops and unit mocks do not establish flag-ON E2E coverage. Shared initialization needs ambient load, untouched dirty/Save state and navigation coverage; explicit OFF evidence matters where compatibility is claimed. Existing pinned tests can suffice; a new test file is not inherently required.
+| Flag | Description |
+| --- | --- |
+| `--pr OWNER/REPO#N` | Pull request to review (repeatable for multi-repo PR sets). |
+| `--expect-head SHA` | Pin expected 40-char head SHA for each `--pr` in the same order; fails before spend on mismatch. |
+| `--context-path [OWNER/REPO::]PATH` | Include an unchanged pinned file completely (repeatable). Prefix `OWNER/REPO::` in multi-repo sets. |
+| `--local-dir [OWNER/REPO=]PATH` | Overlay uncommitted/untracked local edits onto a PR head (`run` only; rejected by `eval`). |
+| `--workflow FILE` | Alternate schema-v2 JSON workflow (e.g., `workflows/adr-standard.json`). |
+| `--standard FILE` | Private ADR JSON standard (`schema_version: 1`); required by `adr_judge` workflows and rejected elsewhere. |
+| `--summary-model PROVIDER/MODEL` | Explanation model override. Precedence: `--summary-model` → `FINAL_REVIEW_MODEL` → `PI_MODEL` (only when `PI_PROVIDER=openrouter`). No silent substitution. |
+| `--budget-usd AMOUNT` | Estimated reservation ceiling (default `$0.49`, max `$1.00`). |
+| `--max-calls N` | Maximum paid model calls (default `2` per case). |
+| `--timeout-seconds N` | Per-request timeout in seconds (`30`–`1800`, default `300`). |
+| `--out-dir NEW_DIRECTORY` | Private output directory (must not already exist). |
+| `--dry-run` | Build packets and `cost-plan.json` without any paid model calls or OpenRouter key. |
 
-Verdicts: `pass`, `fail`, `insufficient`, `not_applicable`. Passing criteria need exact visible head/context quotations **and exact quotations of the explanation claims being assessed**. Both are checked locally; invented summary/source quotations or a met finding without a claim link are rejected. The explanation and PR description are not source proof. Grades remain advisory, not execution records, human approval or merge readiness. Omitted necessary context should produce `insufficient`, not a guessed pass.
+### Exit Codes
 
-## ADR standard judge
+| Exit | Meaning |
+| --- | --- |
+| **`0`** | Review passed, `not_applicable`, or `--dry-run` `planned` (for `eval`: every expected verdict/range matched). |
+| **`1`** | Accepted review **failed** (or `eval` mismatch). |
+| **`2`** | Operational error, validation rejection, budget refusal, or incomplete response (no accepted verdict). |
+| **`3`** | Accepted `insufficient` evidence verdict (key context omitted; no guessed pass). |
 
-One private JSON file can drive a single Jev call that rates a PR against **every** ADR in a policy repository:
+---
+
+## Cost & Safety Boundaries
+
+> [!WARNING]
+> **Estimated admission is not a provider-enforced billing cap.** Token heuristics, changing model rates, or unknown router pricing can still cause actual spend to exceed the estimate. Never claim a measured bill from a `--dry-run`.
+
+- **Whole-plan reservation:** Before the first paid call, the CLI estimates the full explanation + judge plan using `UTF-8 bytes / 3 + 512` input framing tokens, bounded max output tokens, eligible long-context price tiers (no assumed cache discounts), and a **25% safety margin**.
+- **Unknown Jev routing price:** Because `typesafe/jev-router` pricing is unknown upfront, planning conservatively assumes **$10/M input + $30/M output + 25% margin** and logs a warning. Unknown prices are never treated as `$0`.
+- **No refunds & no automatic retries:** Reservations are never refunded if a call finishes cheaply; if actual spend exceeds the reservation or billing comes back unknown (`unpriced_calls > 0`), the bot halts before the next call and preserves all artifacts privately.
+- **Low reasoning effort & exact HTTP-200 receipts:** Non-structured explanation calls send `reasoning: { effort: "low" }` so reasoning models do not burn their entire completion budget before emitting text. If an HTTP 200 response still returns empty text, the CLI persists `call-XX-receipt.json` (`prompt_tokens`, `completion_tokens`, `reasoning_tokens`, `reported_cost_usd`) before failing with exit code `2`.
+- **Credential & transport hygiene:** `OPENROUTER_API_KEY` is passed to `curl` via stdin (never argv or saved files), HTTPS is fixed with redirects disabled, response size/time are bounded, and current environment credential values are screened out of artifacts. (This is defense-in-depth, not a universal secret scanner or prompt-injection guarantee.)
+
+---
+
+## Private Artifacts & Debugging
+
+Each run creates a fresh **`0700`** directory (default under `$HOME/.local/state/final-review-bot/`) with **`0600`** files:
+
+| File | Contents |
+| --- | --- |
+| `evidence.md` | Human-readable findings, linked explanation claims, exact code quotes, GitHub permalinks (or `(uncommitted local overlay)` line numbers), rubric provenance, and gaps. |
+| `report.json` | Validated outcome, cumulative token/cost meter (`unpriced_calls`), and structured task results. |
+| `adr-ratings.json` & `adr-hints.json` | *(ADR-standard mode)* Local structural applicability hints and per-ADR JSON ratings report. |
+| `events.jsonl` | Live-synced, sequenced event journal flushed as each stage and request completes. |
+| `cost-plan.json` | Planned paid calls, public prices / Jev assumptions, and reservation math. |
+| `explain.md` & `*-packet.json` | Compact explanation plus exact packets and full private omission manifests. |
+| `evidence.json` | Complete pinned snapshot with revisions and SHA-256 hashes. |
+| `call-XX-{request,receipt}.json` | Per-call request metadata, returned model, token breakdown, and reported cost. |
+
+### Handy commands
 
 ```sh
-final-review-bot run --workflow workflows/adr-standard.json \
-  --standard "$HOME/private/adr-standard.json" --budget-usd 1.00 \
-  --pr example-org/app#123 --summary-model google/gemini-3.8-flash
-```
+# Watch a live run in real time (no raw prompts or auth headers are logged)
+tail -f "$RUN_DIR/events.jsonl"
 
-The workflow's `adr_judge` task is the only judge and requires `--standard`; `--standard` is rejected for other workflows and for `eval`. The standard is schema-validated (`schema_version: 1`, `deny_unknown_fields`) and pinned to a source repository commit. Each ADR also has a `judging` block: optional `pass_score` override, `evidence_sources` (`diff`, `pr_description`, `context`) that a passing quotation must come from, and `blocking` (a non-blocking ADR is rated and reported but cannot fail the run). Each ADR has an `id`, `slug`, `title`, `category`, pinned `source_path` + `source_sha256`, `requirements`, `pass_criteria`/`fail_criteria`, and `applicability`: `target_repos`, `artifact_types`, `file_globs`, `content_signals`, `applies_when`, `not_applicable_when`. Keep real standards outside this repository.
+# Re-plan an existing private snapshot without re-fetching GitHub (no paid calls)
+cargo run --locked --example plan_snapshot -- \
+  "$HOME/private/evidence.json" "$HOME/private/new-plan" google/gemini-3.8-flash
 
-**Where the standard lives (for now).** The Loyalty & Marketing ADR standard is `standards/adrs.json` in the private `GetDutchie/loyalty-marketing-policies` repository, regenerated from its ADRs with `python3 standards/build_standard.py`. The bot does not fetch or discover it: check out that repository at `main` and pass `--standard <checkout>/standards/adrs.json`.
-
-**Applicability is a hybrid.** Locally and deterministically, each ADR gets a hint (`adr-hints.json`) from structure only: artifact type must include `pull_request`, a target repository must match, a changed path must match a file glob (`*`, `**`, `?`), and, when `content_signals` exist, one must appear in the diff or PR description. Jev receives the hints and every ADR's full text, and its structured verdict is authoritative; each `adr-ratings.json` entry records `hint`, `hint_overridden`, and Jev's own one-sentence `applicability`. Pure Jev evaluation would make N/A irreproducible; pure deterministic gating would miss semantic conditions such as "new logic" or "metrics surface".
-
-**`adr-ratings.json`** (0600, in the run directory) has `summary` and one `adrs[]` record per standard ADR, so N/A ADRs always appear. `status` is `pass|fail|insufficient|not_applicable`; `rating` is an integer 0–10 for `pass` (≥ `pass_score`) and `fail` (< `pass_score`), and `null` for `insufficient` and `not_applicable`. The summary counts applicable vs. not applicable ADRs and averages only rated ADRs, so N/A neither inflates nor penalizes. Local validation requires exactly one entry per ADR, no unknown IDs, no N/A/insufficient rating, a `pass` quotation, and every quotation to be an exact substring of a visible source (complete diff, PR description, explicit context). The PR description is an author claim: it proves what the author wrote (for example required sections), not behavior. The run outcome is `fail` if any ADR fails, else `insufficient`, `pass`, or `not_applicable`.
-
-The judge packet holds the complete diff, PR description and explicit context only; changed-file bodies are represented by the diff. With 18 ADRs Jev needs a larger output allowance (`max_output_tokens` 8000 in the bundled workflow), so an ADR run reserves roughly $0.7 under the assumed Jev price. `--budget-usd` accepts up to **$1.00** (default stays $0.49); this is still an estimate, not a billing cap.
-
-Explanation requests ask for low reasoning effort, and the bundled ADR workflow allows 6000 explanation tokens, because reasoning tokens count against the output limit and a tight limit can leave empty text; such a response now keeps its usage receipt (cost, tokens, `reasoning_tokens`) and then fails without retry.
-
-## Privacy and artifacts
-
-Fresh **0700** directories under `$HOME/.local/state/final-review-bot/`, **0600** files:
-
-- `evidence.json`: complete private snapshot;
-- `explanation-packet.json`, `judge-packet.json`: excerpts and full local omission manifests;
-- `cost-plan.json`: planned calls, prices/assumptions, estimates and existing reservations;
-- `explain.md`, rubric provenance, raw judge JSON and validated `report.json`;
-- per-call request/start/receipt files and executable/workflow hash manifest;
-- `events.jsonl`: timestamped, sequenced journal written and synced as stages/requests/receipts/validations complete, not reconstructed after the run;
-- `evidence.md`: per-criterion findings, linked explanation claims, exact source quotations, pinned GitHub line links, rubric provenance, gaps and non-execution caveats. Evaluation roots also link each case report.
-
-`--out-dir` must be new. Never commit real evidence, private ADRs or reports. API credentials travel to curl on stdin, not argv/files; large request bodies use separate private files. HTTPS endpoint is fixed, redirects disabled, response/time/size bounds applied, and current environment credential values screened. This is not a universal secret scanner or a guarantee against model prompt injection.
-
-Watch a running invocation with `tail -f "$RUN_DIR/events.jsonl"`. Events reference private request/receipt artifacts and contain stage/cost/validation metadata, not raw prompts, authorization headers or provider error bodies. Once finished, open `$RUN_DIR/evidence.md`; failed/planned runs explicitly say when no judge verdict was accepted. Journaling begins once the fresh artifact directory exists, so an earlier argument/auth/output-directory error may have no journal.
-
-Render a saved run without any network/model calls:
-
-```sh
+# Render a new evidence.md from a saved run offline (refuses to overwrite)
 cargo run --locked --example render_evidence -- "$HOME/private/existing-run"
 ```
 
-This creates a new `evidence.md` and refuses to overwrite one. Historical responses lacking summary links are marked legacy and never acquire invented claim quotations or retrospective events. Exact quotes/hashes establish artifact consistency, not formal semantic proof or browser execution. Full prompts and raw responses remain separate private artifacts.
+---
 
-Use `--timeout-seconds 900` for slow requests (30–1800; default 300). A timeout can still be billed and is never automatically retried.
+## Evaluation (`eval`)
 
-## Evaluation and offline checks
+Run 2–12 private evaluation cases (single-rubric workflows only; ADR-standard workflows and `--local-dir` are rejected by `eval`):
 
-`final-review-bot eval --cases "$HOME/private/cases.json" --dry-run` plans 2–12 cases without paid calls. Remove `--dry-run` only after approving the spending assumptions. Case JSON has `version:1` and entries with `id`, `prs`, immutable `heads`, optional `context_paths`, `expected`, and optional `min_score`/`max_score`. Expected labels stay local and are never sent to models. Real cases/reports belong outside this repository. Evaluation does not support ADR-standard workflows.
+```sh
+./target/release/final-review-bot eval \
+  --cases "$HOME/private/cases.json" \
+  --summary-model google/gemini-3.8-flash \
+  --dry-run
+```
 
-Run exits: 0 pass/not-applicable/**planned**, 1 failed review, 2 operational/incomplete, 3 insufficient. Actual evaluation exits 0 only when every expected verdict/range matches; `not_applicable` is not a compliant positive. Dry-run evaluation reports `all_planned`, with `all_matched:null`.
+Case files use `version: 1` with `id`, `prs`, immutable `heads`, optional `context_paths`, `expected` verdict, and optional `min_score`/`max_score`. Expected labels stay local and are never sent to models. Dry-run eval reports `all_planned` with `all_matched: null`.
+
+---
+
+## Development & Testing
+
+All automated tests run **100% offline** using synthetic GitHub/OpenRouter fakes—no real credentials, private PR source, or paid API calls.
 
 ```sh
 cargo fmt -- --check
+cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked --examples
 cargo build --locked
 python3 -m unittest discover -s tests -v
-cargo clippy --locked --all-targets -- -D warnings
 cargo build --release --locked
 ```
 
-Synthetic tests use fake GitHub/OpenRouter transports, not real credentials, PR source or paid models. CI never uploads runtime artifacts. Historical old-architecture calibration does not establish the quality or actual cost of this rework; live recalibration requires separate authorization.
+> **Public repository boundary:** Never commit real PR diffs, private ADR text, credentials, private evaluation cases, or raw run artifacts to this repository.
