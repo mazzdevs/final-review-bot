@@ -1,5 +1,5 @@
 use crate::evidence::{safe_path, valid_repo, Evidence, PrSnapshot};
-use crate::model::Receipt;
+use crate::model::{ChoiceDecision, Receipt, ScoreDecision};
 use crate::workflow::{Citation, Verdict};
 use crate::{digest, read_bounded, valid_sha, Result};
 use serde::{Deserialize, Serialize};
@@ -320,7 +320,230 @@ pub struct Ratings {
     pub receipt: Option<Receipt>,
 }
 
+impl Summary {
+    fn from_adrs(adrs: &[Rating]) -> Self {
+        let count = |v: Verdict| adrs.iter().filter(|r| r.status == v).count();
+        let ids = |applicable: bool| {
+            adrs.iter()
+                .filter(|r| (r.status != Verdict::NotApplicable) == applicable)
+                .map(|r| r.id.clone())
+                .collect::<Vec<_>>()
+        };
+        let rated: Vec<f64> = adrs
+            .iter()
+            .filter_map(|r| r.rating.map(f64::from))
+            .collect();
+        Self {
+            total: adrs.len(),
+            not_applicable: count(Verdict::NotApplicable),
+            applicable: adrs.len() - count(Verdict::NotApplicable),
+            pass: count(Verdict::Pass),
+            fail: count(Verdict::Fail),
+            blocking_fail: adrs
+                .iter()
+                .filter(|r| r.status == Verdict::Fail && r.blocking)
+                .count(),
+            insufficient: count(Verdict::Insufficient),
+            rated: rated.len(),
+            mean_rating: (!rated.is_empty())
+                .then(|| (rated.iter().sum::<f64>() / rated.len() as f64 * 100.0).round() / 100.0),
+            hint_overrides: adrs.iter().filter(|r| r.hint_overridden).count(),
+            applicable_ids: ids(true),
+            not_applicable_ids: ids(false),
+        }
+    }
+}
+
+pub fn score_scale(pass_score: u8) -> Vec<String> {
+    vec![
+        "0: complete violation or absence of required safeguards".into(),
+        "1: severe violations across almost all requirements".into(),
+        "2: major required criteria missing or contradicted".into(),
+        "3: multiple important requirements unmet".into(),
+        "4: partial attempt with key requirements missing".into(),
+        "5: half-complete compliance with material gaps".into(),
+        "6: most requirements attempted but at least one key check is flawed or incomplete".into(),
+        "7: close to passing but falls short of full compliance".into(),
+        format!(
+            "8: passes cleanly with minor non-blocking rough edges (threshold {pass_score}/10)"
+        ),
+        "9: strong pass, all applicable requirements clearly met in supplied source".into(),
+        "10: exemplary pass, thorough and unambiguous compliance across every requirement".into(),
+    ]
+}
+
+pub fn decision_questions(standard: &Standard, hints: &[Hint], default_pass_score: u8) -> Value {
+    let mut questions = serde_json::Map::new();
+    for (adr, hint) in standard.adrs.iter().zip(hints) {
+        let pass_score = adr.judging.pass_score.unwrap_or(default_pass_score);
+        let mut instructions = format!(
+            "ADR {} — {} (category: {}). Applies when: {}.",
+            adr.id,
+            adr.title,
+            adr.category,
+            adr.applicability.applies_when.join("; ")
+        );
+        if !adr.applicability.not_applicable_when.is_empty() {
+            instructions.push_str(&format!(
+                " Not applicable when: {}.",
+                adr.applicability.not_applicable_when.join("; ")
+            ));
+        }
+        instructions.push_str(&format!(
+            " Requirements: {}. Local pre-classification hint: likely_applicable={} ({}). Rely strictly on supplied diff/source/context evidence (source inspection only; no executed tests).",
+            adr.requirements.join("; "),
+            hint.applicable,
+            hint.basis
+        ));
+        let na_desc = if adr.applicability.not_applicable_when.is_empty() {
+            "This ADR does not govern the changed repositories, files, or behavior in this PR."
+                .into()
+        } else {
+            format!(
+                "This ADR does not apply: {}",
+                adr.applicability.not_applicable_when.join("; ")
+            )
+        };
+        questions.insert(
+            format!("adr_{}_status", adr.id),
+            json!({
+                "type": "choice",
+                "instructions": instructions,
+                "criteria": {
+                    "not_applicable": na_desc,
+                    "pass": format!("ADR applies and supplied evidence satisfies pass criteria: {}", adr.pass_criteria),
+                    "fail": format!("ADR applies and supplied evidence violates requirements or matches fail criteria: {}", adr.fail_criteria),
+                    "insufficient": "ADR appears applicable, but required evidence is missing or truncated from supplied sources."
+                }
+            }),
+        );
+        questions.insert(
+            format!("adr_{}_score", adr.id),
+            json!({
+                "type": "score",
+                "instructions": format!(
+                    "Rate how well this PR satisfies ADR {} ({}) on a 0-10 scale (pass threshold {}/10). Pass criteria: {}. Fail criteria: {}.",
+                    adr.id, adr.title, pass_score, adr.pass_criteria, adr.fail_criteria
+                ),
+                "criteria": score_scale(pass_score)
+            }),
+        );
+    }
+    Value::Object(questions)
+}
+
 impl Ratings {
+    /// Parses Decisions API answers (one status choice + one 0-10 score per ADR) fail-closed.
+    pub fn from_decisions(
+        answers: &serde_json::Map<String, Value>,
+        standard: &Standard,
+        hints: &[Hint],
+        threshold: u8,
+        shown: &Evidence,
+        judge_model: &str,
+    ) -> Result<Self> {
+        let mut adrs = Vec::new();
+        let mut gaps = Vec::new();
+        for (adr, hint) in standard.adrs.iter().zip(hints) {
+            let status_key = format!("adr_{}_status", adr.id);
+            let score_key = format!("adr_{}_score", adr.id);
+            let choice = ChoiceDecision::parse(
+                answers,
+                &status_key,
+                &["pass", "fail", "insufficient", "not_applicable"],
+            )?;
+            let score = ScoreDecision::parse(answers, &score_key, 10)?;
+            let pass_score = adr.judging.pass_score.unwrap_or(threshold);
+            let raw_status = match choice.choice.as_str() {
+                "pass" => Verdict::Pass,
+                "fail" => Verdict::Fail,
+                "insufficient" => Verdict::Insufficient,
+                _ => Verdict::NotApplicable,
+            };
+            let (status, rating) = match raw_status {
+                Verdict::NotApplicable => (Verdict::NotApplicable, None),
+                Verdict::Insufficient => (Verdict::Insufficient, None),
+                Verdict::Fail => {
+                    let rating = if score.score < f64::from(pass_score) {
+                        (score.score.floor() as u8).min(pass_score.saturating_sub(1))
+                    } else {
+                        gaps.push(format!(
+                            "ADR {} ({}) failed status choice despite score {:.2}/10; kept as fail.",
+                            adr.id, adr.title, score.score
+                        ));
+                        score.rounded
+                    };
+                    (Verdict::Fail, Some(rating))
+                }
+                Verdict::Pass => {
+                    if score.rounded < pass_score {
+                        gaps.push(format!(
+                            "ADR {} ({}) scored {:.2}/10 (below threshold {}/10) despite pass choice; downgraded to fail.",
+                            adr.id, adr.title, score.score, pass_score
+                        ));
+                        (Verdict::Fail, Some(score.rounded))
+                    } else {
+                        (Verdict::Pass, Some(score.rounded))
+                    }
+                }
+            };
+            let applicability = if status == Verdict::NotApplicable {
+                format!(
+                    "Not applicable per {judge_model} ({}); hint: {}",
+                    choice.format_summary(),
+                    hint.basis
+                )
+            } else {
+                format!(
+                    "Applicable per {judge_model} ({}); hint: {}",
+                    choice.format_summary(),
+                    hint.basis
+                )
+            };
+            let score_note = match rating {
+                Some(r) => format!(
+                    "score {r}/10 (expected {:.2}{})",
+                    score.score,
+                    score
+                        .confidence
+                        .map(|c| format!(", conf={c:.2}"))
+                        .unwrap_or_default()
+                ),
+                None => "not scored".into(),
+            };
+            let reason = format!(
+                "Decision ({judge_model}): {}; {score_note}.",
+                choice.format_summary()
+            );
+            adrs.push(Rating {
+                id: adr.id.clone(),
+                slug: adr.slug.clone(),
+                title: adr.title.clone(),
+                category: adr.category.clone(),
+                pass_score,
+                blocking: adr.judging.blocking,
+                hint_overridden: hint.applicable == (status == Verdict::NotApplicable),
+                hint: hint.clone(),
+                status,
+                rating,
+                applicability,
+                reason,
+                evidence: Vec::new(),
+            });
+        }
+        let summary = Summary::from_adrs(&adrs);
+        Ok(Self {
+            schema_version: 1,
+            standard: json!({"id":standard.id,"source":standard.source,"file_sha256":standard.sha256}),
+            prs: shown.prs.clone(),
+            judge_model: judge_model.into(),
+            pass_score: threshold,
+            summary,
+            adrs,
+            gaps,
+            receipt: None,
+        })
+    }
     /// Validates the judge reply and returns one record per standard ADR, in standard order.
     pub fn parse(
         raw: &str,
@@ -404,35 +627,7 @@ impl Ratings {
                 evidence: entry.evidence,
             });
         }
-        let count = |v: Verdict| adrs.iter().filter(|r| r.status == v).count();
-        let ids = |applicable: bool| {
-            adrs.iter()
-                .filter(|r| (r.status != Verdict::NotApplicable) == applicable)
-                .map(|r| r.id.clone())
-                .collect::<Vec<_>>()
-        };
-        let rated: Vec<f64> = adrs
-            .iter()
-            .filter_map(|r| r.rating.map(f64::from))
-            .collect();
-        let summary = Summary {
-            total: adrs.len(),
-            not_applicable: count(Verdict::NotApplicable),
-            applicable: adrs.len() - count(Verdict::NotApplicable),
-            pass: count(Verdict::Pass),
-            fail: count(Verdict::Fail),
-            blocking_fail: adrs
-                .iter()
-                .filter(|r| r.status == Verdict::Fail && r.blocking)
-                .count(),
-            insufficient: count(Verdict::Insufficient),
-            rated: rated.len(),
-            mean_rating: (!rated.is_empty())
-                .then(|| (rated.iter().sum::<f64>() / rated.len() as f64 * 100.0).round() / 100.0),
-            hint_overrides: adrs.iter().filter(|r| r.hint_overridden).count(),
-            applicable_ids: ids(true),
-            not_applicable_ids: ids(false),
-        };
+        let summary = Summary::from_adrs(&adrs);
         Ok(Self {
             schema_version: 1,
             standard: json!({"id":standard.id,"source":standard.source,"file_sha256":standard.sha256}),
@@ -659,5 +854,52 @@ mod tests {
         assert!(parse(json!([ok("1"), ok("1"), ok("3")])).is_err());
         assert!(parse(json!([ok("1"), ok("2"), ok("9")])).is_err());
         assert!(parse(json!([ok("1"), ok("2"), ok("3")])).is_ok());
+    }
+    #[test]
+    fn decisions_ratings_enforce_fail_closed_consistency() {
+        let s = standard();
+        let h: Vec<_> = s
+            .adrs
+            .iter()
+            .map(|a| a.hint(&["o/r"], &["src/a.ts"], ""))
+            .collect();
+        let questions = decision_questions(&s, &h, 8);
+        assert_eq!(questions.as_object().unwrap().len(), 6);
+        let answers = json!({
+            "adr_1_status": {"type":"choice","choice":"pass","confidence":0.95,"probabilities":{"pass":0.96,"fail":0.02,"insufficient":0.01,"not_applicable":0.01}},
+            "adr_1_score": {"type":"score","score":8.8,"confidence":0.9},
+            "adr_2_status": {"type":"choice","choice":"pass","confidence":0.6,"probabilities":{"pass":0.7,"fail":0.3,"insufficient":0.0,"not_applicable":0.0}},
+            "adr_2_score": {"type":"score","score":6.2,"confidence":0.8},
+            "adr_3_status": {"type":"choice","choice":"not_applicable","confidence":0.99,"probabilities":{"pass":0.0,"fail":0.0,"insufficient":0.01,"not_applicable":0.99}},
+            "adr_3_score": {"type":"score","score":0.0,"confidence":0.9}
+        });
+        let ratings = Ratings::from_decisions(
+            answers.as_object().unwrap(),
+            &s,
+            &h,
+            8,
+            &shown(),
+            "typesafe/jev-1.14",
+        )
+        .unwrap();
+        assert_eq!(ratings.adrs[0].status, Verdict::Pass);
+        assert_eq!(ratings.adrs[0].rating, Some(9));
+        assert_eq!(ratings.adrs[1].status, Verdict::Fail);
+        assert_eq!(ratings.adrs[1].rating, Some(6));
+        assert_eq!(ratings.adrs[2].status, Verdict::NotApplicable);
+        assert_eq!(ratings.adrs[2].rating, None);
+        assert_eq!(ratings.outcome(), "fail");
+        assert_eq!(ratings.gaps.len(), 1);
+        let mut refused = answers;
+        refused["adr_1_status"] = json!({"type":"refusal"});
+        assert!(Ratings::from_decisions(
+            refused.as_object().unwrap(),
+            &s,
+            &h,
+            8,
+            &shown(),
+            "typesafe/jev-1.14",
+        )
+        .is_err());
     }
 }

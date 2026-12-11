@@ -12,7 +12,8 @@
       "id": "adr-judge",
       "kind": "adr_judge",
       "depends_on": ["explain"],
-      "model": "typesafe/jev-router",
+      "model": "google/gemini-decision-1",
+      "api": "decisions",
       "max_output_tokens": 8000,
       "pass_score": 8
     }

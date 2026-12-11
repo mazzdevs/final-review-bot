@@ -40,16 +40,25 @@ mode=__MODE__
 assert sys.argv[1:]==['--disable','--config','-']
 assert 'OPENROUTER_API_KEY' not in os.environ and 'GH_TOKEN' not in os.environ
 config=sys.stdin.read()
+if 'https://openrouter.ai/api/v1/models?output_modalities=decisions"' in config:
+ assert 'fake-openrouter-key' not in config
+ prices={'prompt':'0.0000001','completion':'0'}
+ if mode=='expensive': prices={'prompt':'0.01','completion':'0'}
+ if mode=='case_budget': prices={'prompt':'0.000005','completion':'0'}
+ data=[{'id':'google/gemini-decision-1','pricing':prices},{'id':'typesafe/jev-1.14','pricing':{'prompt':'0.000000042','completion':'0'}}]
+ if mode=='missing_price': data=[]
+ print(json.dumps({'data':data})+'\n200');sys.exit(0)
 if 'https://openrouter.ai/api/v1/models"' in config:
  assert 'fake-openrouter-key' not in config
  prices={'prompt':'0.000002','completion':'0.00001'}
  if mode=='expensive': prices={'prompt':'0.01','completion':'0.01'}
- if mode=='case_budget': prices={'prompt':'0.00001','completion':'0.00003'}
+ if mode=='case_budget': prices={'prompt':'0.00001','completion':'0.00004'}
  data=[{'id':'synthetic/explainer','pricing':prices},{'id':'typesafe/jev-router','pricing':{'prompt':'-1','completion':'-1'}}]
  if mode=='missing_price': data=[]
  print(json.dumps({'data':data})+'\n200');sys.exit(0)
 assert 'fake-openrouter-key-not-a-credential' in config
-assert 'https://openrouter.ai/api/v1/chat/completions' in config
+is_decisions='https://openrouter.ai/api/alpha/decisions' in config
+assert is_decisions or ('https://openrouter.ai/api/v1/chat/completions' in config)
 assert 'proto = "=https"' in config
 assert len(config)<16384
 assert 'max-time = 900' in config if mode=='timeout_override' else 'max-time = 300' in config
@@ -65,11 +74,48 @@ rows=[json.loads(line) for line in journal.read_text().splitlines()]
 assert rows[-1]['event']=='model_request_started'
 assert rows[-1]['data']['call']==int(Path(filename[1:]).name.split('-')[1])
 assert 'fake-openrouter-key-not-a-credential' not in journal.read_text()
+trace=__TRACE__
+if is_decisions:
+ assert 'DO_NOT_LEAK_NEGATIVE_CASE' not in json.dumps(body['state'])
+ assert 'TOP_SECRET_EVAL_EXPECTATION' not in json.dumps(body['state'])
+ with open(trace,'a') as f: f.write(json.dumps({'model':body['model'],'judge':True,'api':'decisions'})+'\n')
+ if mode=='http': print('{"error":"do not echo raw server body"}\n429'); sys.exit(0)
+ if mode=='network_timeout': sys.exit(28)
+ questions=body['questions']
+ answers={}
+ if 'overall_verdict' in questions:
+  failed=mode=='fail' or (mode=='eval' and body['state']['evidence']['prs'][0]['reference']['number']==1)
+  for k in questions:
+   if k.startswith('criterion_'):
+    st='missing' if (failed and k=='criterion_explicit_flag_on') else 'met'
+    answers[k]={'type':'choice','choice':st,'confidence':0.95,'probabilities':{'met':0.02 if st=='missing' else 0.96,'missing':0.96 if st=='missing' else 0.02,'unknown':0.01,'not_applicable':0.01}}
+  answers['overall_verdict']={'type':'choice','choice':'fail' if failed else 'pass','confidence':0.95,'probabilities':{'pass':0.02 if failed else 0.96,'fail':0.96 if failed else 0.02,'insufficient':0.01,'not_applicable':0.01}}
+  answers['overall_score']={'type':'score','score':2.0 if failed else 9.0,'confidence':0.92}
+  if mode=='decision_refusal': answers['overall_verdict']={'type':'refusal'}
+  if mode=='decision_missing': answers.pop('overall_score')
+  if mode=='decision_bad_score': answers['overall_score']={'type':'score','score':11.5}
+ else:
+  adr_ids=[]
+  for k in questions:
+   if k.startswith('adr_') and k.endswith('_status'):
+    adr_ids.append(k[len('adr_'):-len('_status')])
+  for i,aid in enumerate(adr_ids):
+   if i==0:
+    answers[f'adr_{aid}_status']={'type':'choice','choice':'pass','confidence':0.96,'probabilities':{'pass':0.97,'fail':0.01,'insufficient':0.01,'not_applicable':0.01}}
+    answers[f'adr_{aid}_score']={'type':'score','score':9.0,'confidence':0.94}
+   else:
+    answers[f'adr_{aid}_status']={'type':'choice','choice':'not_applicable','confidence':0.99,'probabilities':{'pass':0.0,'fail':0.0,'insufficient':0.01,'not_applicable':0.99}}
+    answers[f'adr_{aid}_score']={'type':'score','score':0.0,'confidence':0.95}
+  if mode=='adr_decision_refusal': answers[f'adr_{adr_ids[0]}_status']={'type':'refusal'}
+  if mode=='adr_decision_missing': answers.pop(f'adr_{adr_ids[0]}_score')
+ usage={'cost':0.70 if mode=='overrun' else 0.001,'input_tokens':500,'output_tokens':40}
+ if mode=='unpriced': usage.pop('cost')
+ print(json.dumps({'id':'gen-dec-test','model':body['model'],'provider':'TypeSafe','answers':answers,'usage':usage})+'\n200')
+ sys.exit(0)
 user=json.loads(body['messages'][1]['content'])
 assert 'DO_NOT_LEAK_NEGATIVE_CASE' not in json.dumps(user)
 assert 'TOP_SECRET_EVAL_EXPECTATION' not in json.dumps(user)
-trace=__TRACE__
-with open(trace,'a') as f: f.write(json.dumps({'model':body['model'],'judge':'response_format' in body})+'\n')
+with open(trace,'a') as f: f.write(json.dumps({'model':body['model'],'judge':'response_format' in body,'api':'chat'})+'\n')
 if mode=='http': print('{"error":"do not echo raw server body"}\n429'); sys.exit(0)
 if mode=='network_timeout': sys.exit(28)
 if 'response_format' not in body:
@@ -222,10 +268,25 @@ class Cli(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(json.loads(result.stdout)["outcome"], "fail")
 
+    def chat_workflow(self, adr=False):
+        source = ROOT / ("workflows/adr-standard.json" if adr else "workflows/final-review.json")
+        flow = json.loads(source.read_text())
+        flow["tasks"][1]["model"] = "typesafe/jev-router"
+        flow["tasks"][1]["api"] = "chat"
+        path = self.home / ("chat-adr-workflow.json" if adr else "chat-workflow.json")
+        path.write_text(json.dumps(flow))
+        return path
+
     def test_bad_quotes_scores_schema_and_truncated_judges_fail_closed(self):
         for mode in ["bad_quote", "bad_summary_quote", "missing_summary_link", "bad_score", "extra_field", "judge_length"]:
             with self.subTest(mode=mode):
                 # Each invocation needs a fresh output directory.
+                self.scripts(mode)
+                result = self.run_cli("run", "--pr", "synthetic/example#1", "--workflow", str(self.chat_workflow()), "--out-dir", str(self.home / mode))
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["outcome"], "error")
+        for mode in ["decision_refusal", "decision_missing", "decision_bad_score"]:
+            with self.subTest(mode=mode):
                 self.scripts(mode)
                 result = self.run_cli("run", "--pr", "synthetic/example#1", "--out-dir", str(self.home / mode))
                 self.assertEqual(result.returncode, 2, result.stderr)
@@ -290,16 +351,14 @@ class Cli(unittest.TestCase):
         self.assertIn('judge_validated', names)
         self.assertTrue(all(isinstance(r['timestamp_unix_ms'], int) for r in rows))
         evidence = (self.home / 'out/evidence.md').read_text()
-        self.assertIn('Explanation claims assessed', evidence)
-        self.assertIn('explicit ON', evidence)
-        self.assertIn('/blob/' + 'a' * 40 + '/e2e/widget.test.ts#L1-L1', evidence)
+        self.assertIn('Decisions API (google/gemini-decision-1)', evidence)
         self.assertIn('Pinned rubric:', evidence)
         self.assertIn('no browser tests', evidence)
         self.assertEqual(stat.S_IMODE((self.home / 'out/evidence.md').stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE((self.home / 'out/events.jsonl').stat().st_mode), 0o600)
 
     def test_rejected_summary_claim_has_journal_and_no_accepted_verdict(self):
-        result = self.review('bad_summary_quote')
+        result = self.review('bad_summary_quote', '--workflow', str(self.chat_workflow()))
         self.assertEqual(result.returncode, 2, result.stderr)
         rows = [json.loads(s) for s in (self.home / 'out/events.jsonl').read_text().splitlines()]
         self.assertNotIn('judge_validated', [r['event'] for r in rows])
@@ -328,9 +387,17 @@ class Cli(unittest.TestCase):
         self.assertEqual(plan['planned_paid_calls'], 2)
         self.assertLess(plan['estimated_total_usd'], 0.49)
         self.assertFalse(plan['billing_cap_guaranteed'])
+        self.assertFalse(plan['estimates'][1]['price']['assumed'])
+        self.assertEqual(plan['estimates'][1]['model'], 'google/gemini-decision-1')
+        self.assertEqual(list((self.home / 'out').glob('call-*-started.json')), [])
+
+    def test_chat_router_dry_run_warns_about_assumed_price(self):
+        self.env.pop('OPENROUTER_API_KEY')
+        result = self.review('pass', '--dry-run', '--workflow', str(self.chat_workflow()))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plan = json.loads((self.home / 'out/cost-plan.json').read_text())
         self.assertIn('UNKNOWN Jev routing price', result.stderr)
         self.assertTrue(plan['estimates'][1]['price']['assumed'])
-        self.assertEqual(list((self.home / 'out').glob('call-*-started.json')), [])
 
     def test_whole_plan_price_and_call_limits_block_before_first_payment(self):
         for mode, extra in [('expensive', []), ('missing_price', []), ('pass', ['--budget-usd', '0.01']), ('pass', ['--max-calls', '1'])]:
@@ -452,6 +519,18 @@ class Cli(unittest.TestCase):
                 self.scripts(mode)
                 out = self.home / mode
                 result = self.run_cli("run", "--pr", "synthetic/example#1", "--out-dir", str(out),
+                                      "--workflow", str(self.chat_workflow(adr=True)), "--standard", str(self.standard()),
+                                      "--budget-usd", "1.00")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertFalse((out / "adr-ratings.json").exists())
+                self.assertTrue((out / "adr-judge-response.json").is_file())
+                self.assertEqual(len(self.calls()), 2)
+        for mode in ["adr_decision_refusal", "adr_decision_missing"]:
+            with self.subTest(mode=mode):
+                self.trace.unlink(missing_ok=True)
+                self.scripts(mode)
+                out = self.home / mode
+                result = self.run_cli("run", "--pr", "synthetic/example#1", "--out-dir", str(out),
                                       "--workflow", str(ROOT / "workflows/adr-standard.json"), "--standard", str(self.standard()),
                                       "--budget-usd", "1.00")
                 self.assertEqual(result.returncode, 2, result.stderr)
@@ -523,6 +602,7 @@ class Cli(unittest.TestCase):
         self.env["FRB_TEST_HEAD_SHA"] = head_sha
         self.scripts("pass")
         result = self.run_cli("run", "--pr", "synthetic/example#1", "--expect-head", head_sha,
+                              "--workflow", str(self.chat_workflow()),
                               "--local-dir", f"synthetic/example={repo}", "--out-dir", str(self.home / "local-out"))
         self.assertEqual(result.returncode, 0, result.stderr)
         evidence = json.loads((self.home / "local-out/evidence.json").read_text())
