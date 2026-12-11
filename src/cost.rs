@@ -82,6 +82,9 @@ impl Price {
             .len()
             .checked_add(user.len())
             .ok_or("request size overflow")?;
+        self.estimate_bytes(bytes, max_output_tokens)
+    }
+    pub fn estimate_bytes(&self, bytes: usize, max_output_tokens: usize) -> Result<Estimate> {
         if bytes > 180_000 {
             return Err(
                 "request exceeds compact input bound; split the PR set; no paid request sent"
@@ -113,8 +116,8 @@ impl Price {
         })
     }
 }
-pub fn catalog() -> Result<Value> {
-    let config="url = \"https://openrouter.ai/api/v1/models\"\nrequest = \"GET\"\nconnect-timeout = 10\nmax-time = 20\nmax-filesize = 8388608\nproto = \"=https\"\ntlsv1.2\nsilent\nwrite-out = \"\\n%{http_code}\"\n";
+fn fetch_catalog(url: &str) -> Result<Value> {
+    let config = format!("url = \"{url}\"\nrequest = \"GET\"\nconnect-timeout = 10\nmax-time = 20\nmax-filesize = 8388608\nproto = \"=https\"\ntlsv1.2\nsilent\nwrite-out = \"\\n%{{http_code}}\"\n");
     let mut command = Command::new("curl");
     command.args(["--disable", "--config", "-"]).env_clear();
     if let Some(path) = std::env::var_os("PATH") {
@@ -130,6 +133,12 @@ pub fn catalog() -> Result<Value> {
         return Err("public price lookup failed; no paid request sent".into());
     }
     serde_json::from_str(body).map_err(|_| "invalid price catalog JSON".into())
+}
+pub fn catalog() -> Result<Value> {
+    fetch_catalog("https://openrouter.ai/api/v1/models")
+}
+pub fn decisions_catalog() -> Result<Value> {
+    fetch_catalog("https://openrouter.ai/api/v1/models?output_modalities=decisions")
 }
 #[cfg(test)]
 mod tests {
@@ -155,5 +164,13 @@ mod tests {
             "a/b"
         )
         .is_err());
+    }
+    #[test]
+    fn jev_decisions_price_is_exact_not_assumed() {
+        let catalog = json!({"data":[{"id":"typesafe/jev-1.14","pricing":{"prompt":"0.000000042","completion":"0"}}]});
+        let p = Price::from_catalog(&catalog, "typesafe/jev-1.14").unwrap();
+        assert!(!p.assumed);
+        let e = p.estimate_bytes(30_000, 0).unwrap();
+        assert!(e.estimated_usd > 0.0 && e.estimated_usd < 0.002);
     }
 }

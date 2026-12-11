@@ -6,13 +6,14 @@
       "id": "explain",
       "kind": "summarize",
       "depends_on": [],
-      "max_output_tokens": 3000
+      "max_output_tokens": 6000
     },
     {
       "id": "ld-e2e",
       "kind": "judge",
       "depends_on": ["explain"],
-      "model": "typesafe/jev-router",
+      "model": "google/gemini-decision-1",
+      "api": "decisions",
       "max_output_tokens": 1800,
       "pass_score": 8,
       "criteria": ["explicit_flag_on", "ambient_page", "legacy_flag_off", "evidence_integrity"],

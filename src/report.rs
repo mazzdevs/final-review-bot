@@ -3,7 +3,7 @@ use crate::{
     evidence::{self, Evidence},
     packet::Packet,
     read_bounded, save,
-    workflow::RunReport,
+    workflow::{Api, RunReport},
     Result,
 };
 use serde_json::Value;
@@ -187,6 +187,7 @@ pub fn write(
                 }
             }
         }
+        let decisions_mode = task.api == Some(Api::Decisions);
         for finding in &grade.findings {
             writeln!(
                 out,
@@ -196,6 +197,9 @@ pub fn write(
                 text(&finding.explanation)
             )
             .unwrap();
+            if decisions_mode && finding.summary_quotes.is_empty() && finding.evidence.is_empty() {
+                continue;
+            }
             out.push_str("**Explanation claims assessed**\n\n");
             if finding.summary_quotes.is_empty() {
                 out.push_str(if historical{"No exact summary linkage was recorded by this legacy response; do not infer one.\n\n"}else{"No summary quotation supplied: the finding must not be interpreted as a checked quote-to-claim link.\n\n"});
