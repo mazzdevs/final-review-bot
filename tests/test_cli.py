@@ -411,7 +411,7 @@ class Cli(unittest.TestCase):
     def adr_run(self, mode="adr", *extra, standard=True):
         self.scripts(mode)
         args = ["run", "--pr", "synthetic/example#1", "--out-dir", str(self.home / "out"),
-                "--workflow", str(ROOT / "workflows/adr-standard.json")]
+                "--workflow", str(ROOT / "workflows/adr-standard.json"), "--budget-usd", "1.00"]
         if standard:
             args += ["--standard", str(self.standard())]
         return self.run_cli(*args, *extra)
@@ -449,7 +449,8 @@ class Cli(unittest.TestCase):
                 self.scripts(mode)
                 out = self.home / mode
                 result = self.run_cli("run", "--pr", "synthetic/example#1", "--out-dir", str(out),
-                                      "--workflow", str(ROOT / "workflows/adr-standard.json"), "--standard", str(self.standard()))
+                                      "--workflow", str(ROOT / "workflows/adr-standard.json"), "--standard", str(self.standard()),
+                                      "--budget-usd", "1.00")
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertFalse((out / "adr-ratings.json").exists())
                 self.assertTrue((out / "adr-judge-response.json").is_file())
@@ -473,7 +474,7 @@ class Cli(unittest.TestCase):
 
     def test_adr_dry_run_plans_hints_without_calls_and_budget_ceiling_is_one_dollar(self):
         self.env.pop("OPENROUTER_API_KEY")
-        result = self.adr_run("adr", "--dry-run", "--budget-usd", "1.00")
+        result = self.adr_run("adr", "--dry-run")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["outcome"], "planned")
         self.assertEqual(self.calls(), [])
