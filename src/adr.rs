@@ -25,6 +25,7 @@ pub struct Applicability {
     pub file_globs: Vec<String>,
     pub content_signals: Vec<String>,
     pub applies_when: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_applicable_when: Vec<String>,
 }
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -135,7 +136,7 @@ impl Standard {
                 || !bounded(&a.file_globs, 16, 160, true)
                 || !bounded(&a.content_signals, 16, 80, true)
                 || !bounded(&a.applies_when, 8, 600, false)
-                || !bounded(&a.not_applicable_when, 8, 600, false)
+                || !bounded(&a.not_applicable_when, 8, 600, true)
                 || adr
                     .judging
                     .pass_score
@@ -545,6 +546,35 @@ mod tests {
         assert!(signal.hint(&["o/r"], &["a.ts"], "uses a mutex").applicable);
         signal.applicability.target_repos = vec!["other/repo".into()];
         assert!(!signal.hint(&["o/r"], &["a.ts"], "mutex").applicable);
+    }
+    #[test]
+    fn not_applicable_when_is_optional_and_omitted_when_empty() {
+        let raw = json!({
+            "schema_version": 1,
+            "id": "synthetic",
+            "title": "Synthetic",
+            "source": {"repo": "o/policies", "ref": "main", "commit": "b".repeat(40)},
+            "adrs": [{
+                "id": "1", "slug": "slug-1", "title": "Synthetic ADR 1",
+                "category": "synthetic", "status": "accepted", "declared_repos": ["all"],
+                "source_path": "policies/1.md", "source_sha256": "a".repeat(64),
+                "applicability": {
+                    "target_repos": ["*"], "artifact_types": ["pull_request"],
+                    "file_globs": ["**"], "content_signals": [],
+                    "applies_when": ["PR changes feature-flag behavior."]
+                },
+                "judging": {"pass_score": null, "evidence_sources": ["diff"], "blocking": true},
+                "requirements": ["Synthetic requirement."],
+                "pass_criteria": "met", "fail_criteria": "unmet"
+            }]
+        });
+        let std: Standard = serde_json::from_value(raw).unwrap();
+        std.validate().unwrap();
+        assert!(std.adrs[0].applicability.not_applicable_when.is_empty());
+        let view = std.model_view(8);
+        assert!(view[0]["applicability"]
+            .get("not_applicable_when")
+            .is_none());
     }
     #[test]
     fn standard_rejects_bad_schema_duplicates_and_unknown_fields() {

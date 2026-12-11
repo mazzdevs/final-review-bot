@@ -167,7 +167,7 @@ One schema-validated JSON file (`schema_version: 1`, `deny_unknown_fields`) defi
           "PR adds or modifies behavior behind a feature flag"
         ],
         "not_applicable_when": [
-          "PR has no feature-flag changes or only touches documentation"
+          "PR only deletes a retired flag that is already 100% rolled out"
         ]
       },
       "judging": {
@@ -190,7 +190,7 @@ One schema-validated JSON file (`schema_version: 1`, `deny_unknown_fields`) defi
 ### How hybrid applicability works
 
 1. **Deterministic local hints (`adr-hints.json`):** Before calling Jev, the CLI evaluates structural filters locally: `artifact_types` must include `"pull_request"`, `target_repos` must match, a changed path must match `file_globs` (`*`, `**`, `?`), and when `content_signals` are present, at least one must appear in the diff or PR description.
-2. **Authoritative Jev verdict:** Jev receives both the local hints and every ADR's full text (`applies_when` / `not_applicable_when`). It can override a structural hint for semantic reasons (such as *"new business logic"*), and every entry in `adr-ratings.json` records `hint`, `hint_overridden`, and a one-sentence `applicability` explanation.
+2. **Authoritative Jev verdict:** Jev receives both the local hints and every ADR's full text (`applies_when`, plus optional `not_applicable_when` when an ADR has non-obvious carve-outs or exceptions). It can override a structural hint for semantic reasons (such as *"new business logic"*), and every entry in `adr-ratings.json` records `hint`, `hint_overridden`, and a one-sentence `applicability` explanation.
 
 ### Per-ADR `judging` controls
 
