@@ -71,6 +71,7 @@ with open(trace,'a') as f: f.write(json.dumps({'model':body['model'],'judge':'re
 if mode=='http': print('{"error":"do not echo raw server body"}\n429'); sys.exit(0)
 if mode=='network_timeout': sys.exit(28)
 if 'response_format' not in body:
+ assert body['reasoning']=={'effort':'low'}
  content='src/widget.ts enables the new behavior for this synthetic feature.\ne2e/widget.test.ts uses the explicit ON test to mock the flag before checking behavior.\nThe assertions inspect outcomes without claiming any actual test execution.'
  if mode=='short': content='Only a short explanation exists here.'
  if mode=='empty_text': content=None

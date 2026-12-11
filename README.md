@@ -115,7 +115,7 @@ The workflow's `adr_judge` task is the only judge and requires `--standard`; `--
 
 The judge packet holds the complete diff, PR description and explicit context only; changed-file bodies are represented by the diff. With 18 ADRs Jev needs a larger output allowance (`max_output_tokens` 8000 in the bundled workflow), so an ADR run reserves roughly $0.7 under the assumed Jev price. `--budget-usd` accepts up to **$1.00** (default stays $0.49); this is still an estimate, not a billing cap.
 
-Use a non-reasoning explanation model. A reasoning model with a tight output limit can spend it all on reasoning and return empty text; such a response now keeps its usage receipt (cost, tokens, `reasoning_tokens`) and then fails without retry.
+Explanation requests ask for low reasoning effort, and the bundled ADR workflow allows 6000 explanation tokens, because reasoning tokens count against the output limit and a tight limit can leave empty text; such a response now keeps its usage receipt (cost, tokens, `reasoning_tokens`) and then fails without retry.
 
 ## Privacy and artifacts
 

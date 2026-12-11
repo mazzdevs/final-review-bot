@@ -189,6 +189,10 @@ impl Router {
         credential_check(user)?;
         let mut body = json!({"model": model, "max_completion_tokens": max_tokens, "usage": {"include": true}, "messages": [{"role":"system","content":system},{"role":"user","content":user}]});
         let structured = schema.is_some();
+        if schema.is_none() {
+            // Reasoning tokens count against the output limit and can leave the explanation empty.
+            body["reasoning"] = json!({"effort":"low"});
+        }
         if let Some(schema) = schema {
             body["temperature"] = json!(0);
             body["response_format"] = json!({"type":"json_schema","json_schema":{"name":"review_grade","strict":true,"schema":schema}});

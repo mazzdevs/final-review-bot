@@ -6,7 +6,7 @@
       "id": "explain",
       "kind": "summarize",
       "depends_on": [],
-      "max_output_tokens": 3000
+      "max_output_tokens": 6000
     },
     {
       "id": "adr-judge",
