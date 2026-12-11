@@ -4,6 +4,8 @@ use serde_json::Value;
 use std::process::Command;
 
 pub const DEFAULT_BUDGET: f64 = 0.49;
+/// Ceiling for an explicit `--budget-usd`; the default stays at `DEFAULT_BUDGET`.
+pub const MAX_BUDGET: f64 = 1.0;
 #[derive(Debug, Clone, Serialize)]
 pub struct Rate {
     pub input_per_million: f64,

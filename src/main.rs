@@ -1,3 +1,4 @@
+use final_review_bot::adr::Standard;
 use final_review_bot::evidence::{parse_pr, Evidence, PrRef};
 use final_review_bot::model::{summary_model, Router};
 use final_review_bot::workflow::{self, RunReport, Verdict, Workflow};
@@ -6,7 +7,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
-const HELP:&str="final-review-bot 0.1.0\n\n  run [--pr OWNER/REPO#N ...] [options]\n  eval --cases PRIVATE.json [options]\n  workflow                         print the bundled JSON workflow\n\nOptions:\n  --workflow FILE                  alternate JSON workflow\n  --summary-model PROVIDER/MODEL    otherwise FINAL_REVIEW_MODEL, then PI_MODEL\n                                   (PI_MODEL requires PI_PROVIDER=openrouter)\n  --context-path [OWNER/REPO::]PATH extra pinned repo file, repeatable\n  --expect-head SHA                one pinned head per --pr, in the same order\n  --out-dir NEW_DIRECTORY          private, must not exist\n  --max-calls N                    maximum paid calls (normally two per case)\n  --budget-usd AMOUNT              estimated reservation budget, at most $0.49\n                                   (default $0.49); NOT a guaranteed billing cap\n  --dry-run                       build packets/cost plan; no paid calls or key needed\n  --timeout-seconds N              30–1800 per model request (default 300)\n\nRequires installed gh, curl, timeout and sha256sum; OPENROUTER_API_KEY and\nGitHub authentication via gh (GH_TOKEN/GITHUB_TOKEN in Flux). Reads GitHub,\nnever writes PRs/flags or executes reviewed code. Artifacts are private.\nRun exits: 0 pass/not-applicable, 1 failed review, 2 operational/incomplete,\n3 insufficient evidence. Eval exits 0 only when every expected label matches.\n";
+const HELP:&str="final-review-bot 0.1.0\n\n  run [--pr OWNER/REPO#N ...] [options]\n  eval --cases PRIVATE.json [options]\n  workflow                         print the bundled JSON workflow\n\nOptions:\n  --workflow FILE                  alternate JSON workflow\n  --standard FILE                  private ADR standard JSON; required by adr_judge workflows\n  --summary-model PROVIDER/MODEL    otherwise FINAL_REVIEW_MODEL, then PI_MODEL\n                                   (PI_MODEL requires PI_PROVIDER=openrouter)\n  --context-path [OWNER/REPO::]PATH extra pinned repo file, repeatable\n  --expect-head SHA                one pinned head per --pr, in the same order\n  --out-dir NEW_DIRECTORY          private, must not exist\n  --max-calls N                    maximum paid calls (normally two per case)\n  --budget-usd AMOUNT              estimated reservation budget, at most $1.00\n                                   (default $0.49); NOT a guaranteed billing cap\n  --dry-run                       build packets/cost plan; no paid calls or key needed\n  --timeout-seconds N              30–1800 per model request (default 300)\n\nRequires installed gh, curl, timeout and sha256sum; OPENROUTER_API_KEY and\nGitHub authentication via gh (GH_TOKEN/GITHUB_TOKEN in Flux). Reads GitHub,\nnever writes PRs/flags or executes reviewed code. Artifacts are private.\nRun exits: 0 pass/not-applicable, 1 failed review, 2 operational/incomplete,\n3 insufficient evidence. Eval exits 0 only when every expected label matches.\n";
 
 #[derive(Default)]
 struct Options {
@@ -15,6 +16,7 @@ struct Options {
     heads: Vec<String>,
     contexts: Vec<String>,
     workflow: Option<PathBuf>,
+    standard: Option<PathBuf>,
     cases: Option<PathBuf>,
     out: Option<PathBuf>,
     model: Option<String>,
@@ -48,6 +50,11 @@ fn options(args: Vec<String>) -> Result<Options> {
             "--workflow" => {
                 if out.workflow.replace(value.into()).is_some() {
                     return Err("duplicate --workflow".into());
+                }
+            }
+            "--standard" => {
+                if out.standard.replace(value.into()).is_some() {
+                    return Err("duplicate --standard".into());
                 }
             }
             "--cases" => {
@@ -103,9 +110,9 @@ fn options(args: Vec<String>) -> Result<Options> {
     }
     if out
         .budget
-        .is_some_and(|n| !n.is_finite() || n <= 0.0 || n > final_review_bot::cost::DEFAULT_BUDGET)
+        .is_some_and(|n| !n.is_finite() || n <= 0.0 || n > final_review_bot::cost::MAX_BUDGET)
     {
-        return Err("--budget-usd must be positive and at most $0.49".into());
+        return Err("--budget-usd must be positive and at most $1.00".into());
     }
     if out.command == "eval"
         && (out.cases.is_none()
@@ -114,6 +121,9 @@ fn options(args: Vec<String>) -> Result<Options> {
             || !out.contexts.is_empty())
     {
         return Err("eval requires --cases; PRs/heads/context belong in each case".into());
+    }
+    if out.command == "eval" && out.standard.is_some() {
+        return Err("--standard is not supported by eval".into());
     }
     if out.command == "run" && out.cases.is_some() {
         return Err("--cases is only valid for eval".into());
@@ -166,6 +176,7 @@ fn default_directory() -> Result<PathBuf> {
         .join(format!("run-{stamp}-{}", std::process::id())))
 }
 struct PrInputs<'a> {
+    standard: Option<&'a Standard>,
     refs: &'a [PrRef],
     heads: &'a [String],
     contexts: &'a [String],
@@ -193,7 +204,7 @@ fn run_one(
         return Err("PR head differs from expected immutable evaluation head".into());
     }
     save_json(&dir.join("evidence.json"), &evidence)?;
-    let report = workflow::execute(flow, &evidence, model, dir, router);
+    let report = workflow::execute(flow, &evidence, model, dir, router, inputs.standard);
     save_json(
         &dir.join("report.json"),
         &json!({"report":report,"meter_cumulative":router.meter,"spending_target_is_not_a_billing_cap":true}),
@@ -222,6 +233,10 @@ fn invoke(opts: Options) -> Result<i32> {
         None => workflow::DEFAULT.into(),
     };
     let flow = Workflow::parse(&text)?;
+    if flow.uses_adr_standard() != opts.standard.is_some() {
+        return Err("--standard is required by, and only valid for, an adr_judge workflow".into());
+    }
+    let standard = opts.standard.as_deref().map(Standard::load).transpose()?;
     let model = summary_model(opts.model.as_deref())?;
     let mut router = Router::from_env(
         opts.max_calls.unwrap_or(if opts.command == "eval" {
@@ -254,6 +269,7 @@ fn invoke(opts: Options) -> Result<i32> {
         match run_one(
             &flow,
             PrInputs {
+                standard: standard.as_ref(),
                 refs: &refs,
                 heads: &opts.heads,
                 contexts: &opts.contexts,
@@ -269,7 +285,7 @@ fn invoke(opts: Options) -> Result<i32> {
                 )?;
                 println!(
                     "{}",
-                    json!({"outcome":report.outcome,"artifacts":dir,"events":dir.join("events.jsonl"),"evidence_report":dir.join("evidence.md"),"dry_run":opts.dry_run,"estimated_cost_usd":report.estimated_cost_usd,"model_calls":router.meter.calls,"reported_cost_usd":router.meter.reported_cost_usd,"unpriced_calls":router.meter.unpriced_calls})
+                    json!({"outcome":report.outcome,"artifacts":dir,"events":dir.join("events.jsonl"),"evidence_report":dir.join("evidence.md"),"adr_ratings":dir.join("adr-ratings.json").is_file().then(|| dir.join("adr-ratings.json")),"dry_run":opts.dry_run,"estimated_cost_usd":report.estimated_cost_usd,"model_calls":router.meter.calls,"reported_cost_usd":router.meter.reported_cost_usd,"unpriced_calls":router.meter.unpriced_calls})
                 );
                 Ok(match report.outcome.as_str() {
                     "pass" | "not_applicable" | "planned" => 0,
@@ -337,6 +353,7 @@ fn invoke(opts: Options) -> Result<i32> {
             match run_one(
                 &flow,
                 PrInputs {
+                    standard: None,
                     refs: &refs,
                     heads: &case.heads,
                     contexts: &case.context_paths,

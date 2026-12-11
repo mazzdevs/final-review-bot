@@ -178,6 +178,13 @@ fn changed_tests(evidence: &Evidence) -> Vec<ChangedTest> {
 }
 impl Packet {
     pub fn build(full: &Evidence, judge: bool) -> Result<Self> {
+        Self::assemble(full, judge, false)
+    }
+    /// Judge packet for ADR review: complete diff, PR description and explicit context.
+    pub fn build_adr(full: &Evidence) -> Result<Self> {
+        Self::assemble(full, true, true)
+    }
+    fn assemble(full: &Evidence, judge: bool, adr: bool) -> Result<Self> {
         let mut packet = Self {
             evidence: Evidence {
                 prs: full.prs.clone(),
@@ -188,7 +195,9 @@ impl Packet {
             changed_tests: changed_tests(full),
         };
         packet.evidence.limitations.push("Sources are explicitly selected, contiguous pinned excerpts. Model coverage lists head/context omissions; the complete base/diff/author inventory stays private. Base source and author claims are not sent; only explanation receives the complete diff. No missing-test/dependency claim is justified by omission. Test-title inventory covers simple added JS/TS titles, not dynamic, parameterized or other-language cases.".into());
-        if judge {
+        if adr {
+            packet.evidence.limitations.push("ADR judge evidence: the complete diff, the mutable author-written PR description, and explicit context. Changed-file bodies are represented by the diff. Unchanged files, base versions, Jira tickets, CI and live systems are not provided; absence from this packet is not proof of absence.".into());
+        } else if judge {
             packet.evidence.limitations.push("Judge evidence is policy-focused: explicit context and changed tests/flag/shared-form-state excerpts; other files remain inventoried but hidden. Use insufficient when omitted context is necessary.".into());
         }
         for source in &full.sources {
@@ -200,6 +209,11 @@ impl Packet {
                 ),
                 "context_source" => (ranges(source, full)?, "explicit context, complete"),
                 "head_source" if full.sources.iter().any(|s|s.kind=="context_source" && s.repo==source.repo && s.revision==source.revision && s.path==source.path) => (Vec::new(),"same pinned file supplied completely as explicit context"),
+                "diff" | "author_claim" if adr => (vec![(1, total)], "complete diff or PR description"),
+                "head_source" if adr => (
+                    Vec::new(),
+                    "omitted: every changed line is in the complete diff; explicit context is sent separately",
+                ),
                 "head_source" if !judge && test_file(&source.path) && total > 0 => (
                     vec![(1,total.min(60))],
                     "test setup header; all changed test bodies are retained in the complete diff",
@@ -255,11 +269,13 @@ impl Packet {
             .collect()
     }
     pub fn check_size(&self, judge: bool) -> Result<()> {
+        self.check_limit(if judge { 64_000 } else { 120_000 }, judge)
+    }
+    pub fn check_limit(&self, limit: usize, judge: bool) -> Result<()> {
         let view = serde_json::json!({"evidence":self.evidence,"coverage":self.model_coverage(),"changed_tests":self.changed_tests});
         let size = serde_json::to_vec(&view)
             .map_err(|_| "cannot measure packet")?
             .len();
-        let limit = if judge { 64_000 } else { 120_000 };
         if size > limit {
             return Err(format!("{} evidence packet is {size} bytes, above {limit}; split the PR set or choose smaller explicit context; no paid request sent",if judge { "judge" } else { "explanation" }));
         }
@@ -298,6 +314,43 @@ mod tests {
         assert!(packet.coverage.iter().any(|c| c.omitted_lines > 9000));
         let judge = Packet::build(&full, true).unwrap();
         assert!(judge.evidence.sources.is_empty());
+    }
+    #[test]
+    fn adr_packet_has_diff_and_description_but_not_changed_file_bodies() {
+        let full = Evidence {
+            prs: vec![],
+            limitations: vec![],
+            sources: vec![
+                source(
+                    "diff",
+                    "PR.diff",
+                    "diff --git a/a.ts b/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n+new\n".into(),
+                ),
+                source(
+                    "author_claim",
+                    "PR-description.md",
+                    "## Problem\nSynthetic.".into(),
+                ),
+                source("head_source", "a.ts", "const a = 1;\n".into()),
+                source("context_source", "ctx.ts", "const ctx = 1;\n".into()),
+            ],
+        };
+        let kinds: Vec<_> = Packet::build_adr(&full)
+            .unwrap()
+            .evidence
+            .sources
+            .iter()
+            .map(|s| s.kind.clone())
+            .collect();
+        assert_eq!(kinds, ["diff", "author_claim", "context_source"]);
+        let plain: Vec<_> = Packet::build(&full, true)
+            .unwrap()
+            .evidence
+            .sources
+            .iter()
+            .map(|s| s.kind.clone())
+            .collect();
+        assert!(!plain.contains(&"author_claim".to_string()));
     }
     #[test]
     fn changed_test_titles_and_real_contiguous_ranges() {

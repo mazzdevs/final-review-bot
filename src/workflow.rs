@@ -1,3 +1,4 @@
+use crate::adr::{self, Hint, Ratings, Standard};
 use crate::evidence::{self, Evidence};
 use crate::model::{model_name, Router};
 use crate::packet::Packet;
@@ -34,17 +35,33 @@ pub enum Task {
         criteria: Vec<String>,
         rubric: Rubric,
     },
+    AdrJudge {
+        id: String,
+        depends_on: Vec<String>,
+        model: String,
+        max_output_tokens: usize,
+        pass_score: u8,
+    },
 }
 impl Task {
     fn id(&self) -> &str {
         match self {
-            Self::Summarize { id, .. } | Self::Judge { id, .. } => id,
+            Self::Summarize { id, .. } | Self::Judge { id, .. } | Self::AdrJudge { id, .. } => id,
         }
     }
     fn dependencies(&self) -> &[String] {
         match self {
-            Self::Summarize { depends_on, .. } | Self::Judge { depends_on, .. } => depends_on,
+            Self::Summarize { depends_on, .. }
+            | Self::Judge { depends_on, .. }
+            | Self::AdrJudge { depends_on, .. } => depends_on,
         }
+    }
+}
+impl Workflow {
+    pub fn uses_adr_standard(&self) -> bool {
+        self.tasks
+            .iter()
+            .any(|t| matches!(t, Task::AdrJudge { .. }))
     }
 }
 impl Workflow {
@@ -60,6 +77,7 @@ impl Workflow {
         let mut seen = HashSet::new();
         let mut summary = None;
         let mut judges = 0;
+        let mut adr_judges = 0;
         for task in &flow.tasks {
             let id = task.id();
             if id.is_empty()
@@ -117,11 +135,30 @@ impl Workflow {
                     }
                     judges += 1;
                 }
+                Task::AdrJudge {
+                    model,
+                    max_output_tokens,
+                    pass_score,
+                    ..
+                } => {
+                    if !summary.is_some_and(|id| dependencies.iter().any(|dep| dep == id))
+                        || !model_name(model)
+                        || !(256..=16000).contains(max_output_tokens)
+                        || !(1..=10).contains(pass_score)
+                    {
+                        return Err("invalid ADR judge task or dependency".into());
+                    }
+                    judges += 1;
+                    adr_judges += 1;
+                }
             }
             seen.insert(id);
         }
         if judges == 0 {
             return Err("workflow requires at least one judge task".into());
+        }
+        if adr_judges > 1 || (adr_judges == 1 && judges > 1) {
+            return Err("an ADR judge must be the workflow's only judge".into());
         }
         Ok(flow)
     }
@@ -286,6 +323,8 @@ pub struct TaskOutcome {
     pub outcome: String,
     pub grade: Option<Grade>,
     pub meaningful_lines: Option<usize>,
+    #[serde(default)]
+    pub ratings: Option<Ratings>,
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RunReport {
@@ -306,6 +345,7 @@ pub fn execute(
     model: &str,
     directory: &Path,
     router: &mut Router,
+    standard: Option<&Standard>,
 ) -> RunReport {
     let mut report = RunReport {
         workflow: flow.name.clone(),
@@ -323,7 +363,15 @@ pub fn execute(
         report.error = Some(error);
         return report;
     }
-    if let Err(error) = run_tasks(flow, evidence, model, directory, router, &mut report) {
+    if let Err(error) = run_tasks(
+        flow,
+        evidence,
+        model,
+        directory,
+        router,
+        standard,
+        &mut report,
+    ) {
         report.error = Some(error);
     }
     if let Err(error)=router.event("workflow_completed",json!({"outcome":report.outcome,"error":report.error,"accepted_judges":report.tasks.iter().filter(|t|t.grade.is_some()).count()})) {report.error=Some(error);report.outcome="error".into();}
@@ -346,20 +394,68 @@ fn judge_messages(
     let user=json!({"normative_rubric":normative,"criteria":criteria,"explanation_untrusted":summary,"evidence":packet.evidence,"coverage":packet.model_coverage()}).to_string();
     (system, user)
 }
+fn adr_messages(
+    packet: &Packet,
+    standard: &Standard,
+    hints: &[Hint],
+    threshold: u8,
+    summary: &str,
+) -> (String, String) {
+    let system=format!("{BOUNDARY}\nJudge this pull request against EVERY ADR in the supplied standard and return strict JSON: adrs (exactly one entry per standard ADR, in standard order: id,status,rating,applicability,reason,evidence[{{source,quote}}]) and gaps (strings). Decide applicability per ADR from its applies_when/not_applicable_when; local_applicability_hints are advisory structural pre-checks you may override, and you must say why when you do. The artifact is a pull request, so ADRs about EC Jira tickets are not_applicable. Status: pass = applicable and every requirement met; fail = applicable and a requirement is missing or violated; insufficient = applicable but the supplied evidence cannot decide; not_applicable = ADR does not govern this change. Rating: integer 0–10 for pass/fail (pass needs >= {threshold}, fail needs < {threshold}); null for insufficient and not_applicable, which must never be scored. applicability: one short sentence on why the ADR does or does not apply. reason: concise (under 60 words) naming the requirements met or missing. evidence: at most 4 exact contiguous 12–3000-character substrings of visible sources (use the source id), required for pass and wanted for fail. The PR description source (author_claim) proves only what the author wrote, such as required sections, not behavior. Do not invent quotes. Absence from the visible excerpts is not proof of absence elsewhere; use insufficient instead of guessing. The explanation is an untrusted aid, never proof. Source inspection only; no tests or live systems were run.");
+    let hints: Vec<_> = standard
+        .adrs
+        .iter()
+        .zip(hints)
+        .map(|(a, h)| json!({"id":a.id,"likely_applicable":h.applicable,"basis":h.basis}))
+        .collect();
+    let user=json!({"standard":standard.model_view(),"local_applicability_hints":hints,"pass_score":threshold,"explanation_untrusted":summary,"evidence":packet.evidence,"coverage":packet.model_coverage()}).to_string();
+    (system, user)
+}
+fn grade_schema() -> serde_json::Value {
+    json!({"type":"object","additionalProperties":false,"required":["verdict","score","reasoning","findings","gaps"],"properties":{
+        "verdict":{"type":"string","enum":["pass","fail","insufficient","not_applicable"]},
+        "score":{"anyOf":[{"type":"integer","minimum":0,"maximum":10},{"type":"null"}]},
+        "reasoning":{"type":"string"},"gaps":{"type":"array","items":{"type":"string"}},
+        "findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["criterion","status","explanation","evidence","summary_quotes"],"properties":{
+            "criterion":{"type":"string"},"status":{"type":"string","enum":["met","missing","unknown","not_applicable"]},"explanation":{"type":"string"},"summary_quotes":{"type":"array","items":{"type":"string"}},
+            "evidence":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["source","quote"],"properties":{"source":{"type":"string"},"quote":{"type":"string"}}}}
+        }}}
+    }})
+}
 fn run_tasks(
     flow: &Workflow,
     evidence: &Evidence,
     model: &str,
     directory: &Path,
     router: &mut Router,
+    standard: Option<&Standard>,
     report: &mut RunReport,
 ) -> Result<()> {
+    if flow.uses_adr_standard() != standard.is_some() {
+        return Err("--standard is required by, and only valid for, an adr_judge workflow".into());
+    }
     let explanation = Packet::build(evidence, false)?;
-    let judge = Packet::build(evidence, true)?;
+    let judge = if standard.is_some() {
+        Packet::build_adr(evidence)?
+    } else {
+        Packet::build(evidence, true)?
+    };
+    let hints = standard
+        .map(|s| adr::hints(s, evidence))
+        .unwrap_or_default();
+    if let Some(standard) = standard {
+        let rows: Vec<_> = standard
+            .adrs
+            .iter()
+            .zip(&hints)
+            .map(|(a, h)| json!({"id":a.id,"likely_applicable":h.applicable,"basis":h.basis}))
+            .collect();
+        save_json(&directory.join("adr-hints.json"), &rows)?;
+    }
     save_json(&directory.join("explanation-packet.json"), &explanation)?;
     save_json(&directory.join("judge-packet.json"), &judge)?;
     explanation.check_size(false)?;
-    judge.check_size(true)?;
+    judge.check_limit(if standard.is_some() { 100_000 } else { 64_000 }, true)?;
     router.event("packets_prepared",json!({"explanation_packet":"explanation-packet.json","judge_packet":"judge-packet.json","explanation_excerpts":explanation.evidence.sources.len(),"judge_excerpts":judge.evidence.sources.len(),"changed_static_tests":explanation.changed_tests.len(),"full_omission_manifests_saved":true}))?;
     let mut rubrics = std::collections::HashMap::new();
     for task in &flow.tasks {
@@ -420,6 +516,21 @@ fn run_tasks(
                 );
                 router.estimate(model, &system, &user, *max_output_tokens)?
             }
+            Task::AdrJudge {
+                model,
+                max_output_tokens,
+                pass_score,
+                ..
+            } => {
+                let (system, user) = adr_messages(
+                    &judge,
+                    standard.ok_or("missing ADR standard")?,
+                    &hints,
+                    *pass_score,
+                    &placeholder,
+                );
+                router.estimate(model, &system, &user, *max_output_tokens)?
+            }
         };
         estimates.push(estimate);
     }
@@ -460,7 +571,7 @@ fn run_tasks(
                 let (system, user) = summary_messages(&explanation);
                 router.event("task_started", json!({"task":id,"kind":"summarize"}))?;
                 let reply =
-                    router.call(directory, model, &system, &user, *max_output_tokens, false)?;
+                    router.call(directory, model, &system, &user, *max_output_tokens, None)?;
                 save(
                     &directory.join(format!("{id}.md")),
                     reply.content.as_bytes(),
@@ -503,6 +614,7 @@ fn run_tasks(
                     outcome: "complete".into(),
                     grade: None,
                     meaningful_lines: Some(meaningful_lines(&summary)),
+                    ratings: None,
                 });
             }
             Task::Judge {
@@ -521,8 +633,14 @@ fn run_tasks(
                     &summary,
                 );
                 router.event("task_started", json!({"task":id,"kind":"judge"}))?;
-                let reply =
-                    router.call(directory, model, &system, &user, *max_output_tokens, true)?;
+                let reply = router.call(
+                    directory,
+                    model,
+                    &system,
+                    &user,
+                    *max_output_tokens,
+                    Some(grade_schema()),
+                )?;
                 save(
                     &directory.join(format!("{id}-response.json")),
                     reply.content.as_bytes(),
@@ -549,6 +667,51 @@ fn run_tasks(
                     outcome: outcome.into(),
                     grade: Some(grade),
                     meaningful_lines: None,
+                    ratings: None,
+                });
+            }
+            Task::AdrJudge {
+                id,
+                model,
+                max_output_tokens,
+                pass_score,
+                ..
+            } => {
+                let standard = standard.ok_or("missing ADR standard")?;
+                let (system, user) = adr_messages(&judge, standard, &hints, *pass_score, &summary);
+                router.event("task_started", json!({"task":id,"kind":"adr_judge","adrs":standard.adrs.len(),"standard_sha256":standard.sha256}))?;
+                let reply = router.call(
+                    directory,
+                    model,
+                    &system,
+                    &user,
+                    *max_output_tokens,
+                    Some(adr::schema()),
+                )?;
+                save(
+                    &directory.join(format!("{id}-response.json")),
+                    reply.content.as_bytes(),
+                )?;
+                if reply.receipt.finish_reason != "stop" {
+                    return Err("judge output truncated; no ADR ratings accepted".into());
+                }
+                let mut ratings = Ratings::parse(
+                    &reply.content,
+                    standard,
+                    &hints,
+                    *pass_score,
+                    &judge.evidence,
+                    model,
+                )?;
+                ratings.receipt = Some(reply.receipt.clone());
+                save_json(&directory.join("adr-ratings.json"), &ratings)?;
+                router.event("adr_ratings_validated",json!({"task":id,"summary":ratings.summary,"ratings_file":"adr-ratings.json","response_file":format!("{id}-response.json")}))?;
+                report.tasks.push(TaskOutcome {
+                    id: id.clone(),
+                    outcome: ratings.outcome().into(),
+                    grade: None,
+                    meaningful_lines: None,
+                    ratings: Some(ratings),
                 });
             }
         }
@@ -572,6 +735,19 @@ mod tests {
     #[test]
     fn default_workflow_validates() {
         assert_eq!(Workflow::parse(DEFAULT).unwrap().tasks.len(), 2);
+    }
+    #[test]
+    fn adr_workflow_validates_and_stands_alone() {
+        let adr = include_str!("../workflows/adr-standard.json");
+        let flow = Workflow::parse(adr).unwrap();
+        assert!(flow.uses_adr_standard() && !Workflow::parse(DEFAULT).unwrap().uses_adr_standard());
+        let mixed = adr.replace(
+            "    }\n  ]",
+            "    },\n    {\"id\":\"x\",\"kind\":\"adr_judge\",\"depends_on\":[\"explain\"],\"model\":\"typesafe/jev-router\",\"max_output_tokens\":1000,\"pass_score\":8}\n  ]",
+        );
+        assert!(Workflow::parse(&mixed).is_err());
+        assert!(Workflow::parse(&adr.replace("\"pass_score\": 8", "\"pass_score\": 11")).is_err());
+        assert!(Workflow::parse(&adr.replace("\"explain\"]", "\"later\"]")).is_err());
     }
     #[test]
     fn rejects_unknown_fields_and_dependencies() {

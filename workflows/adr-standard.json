@@ -1,0 +1,20 @@
+{
+  "version": 2,
+  "name": "adr-standard-review",
+  "tasks": [
+    {
+      "id": "explain",
+      "kind": "summarize",
+      "depends_on": [],
+      "max_output_tokens": 3000
+    },
+    {
+      "id": "adr-judge",
+      "kind": "adr_judge",
+      "depends_on": ["explain"],
+      "model": "typesafe/jev-router",
+      "max_output_tokens": 8000,
+      "pass_score": 8
+    }
+  ]
+}

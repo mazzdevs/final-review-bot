@@ -30,7 +30,7 @@ fn main() -> Result<()> {
     let flow = Workflow::parse(workflow::DEFAULT)?;
     let mut router = Router::from_env(flow.tasks.len(), cost::DEFAULT_BUDGET, 300, true)?;
     router.start_journal(directory)?;
-    let report = workflow::execute(&flow, &evidence, &args[2], directory, &mut router);
+    let report = workflow::execute(&flow, &evidence, &args[2], directory, &mut router, None);
     save_json(
         &directory.join("report.json"),
         &json!({"report":report,"meter":router.meter,"snapshot_replay":true,"paid_calls_disabled":true}),
