@@ -110,6 +110,37 @@ pub fn write(
         .transpose()?;
     let mut judged = false;
     for task in &report.tasks {
+        if let Some(ratings) = &task.ratings {
+            judged = true;
+            let s = &ratings.summary;
+            writeln!(out, "## ADR ratings: {}\n\n{} of {} ADRs applicable, {} not applicable; pass {}, fail {}, insufficient {}; mean rating over {} rated ADRs: **{}**. Full per-ADR report: [adr-ratings.json](adr-ratings.json).\n\n| ADR | Status | Rating | Applicability | Reason |\n|---|---|---|---|---|",
+                text(&task.id), s.applicable, s.total, s.not_applicable, s.pass, s.fail, s.insufficient, s.rated,
+                s.mean_rating.map(|m| m.to_string()).unwrap_or_else(|| "none".into())).unwrap();
+            for r in &ratings.adrs {
+                writeln!(
+                    out,
+                    "| {} | {:?} | {} | {} | {} |",
+                    text(&r.id),
+                    r.status,
+                    r.rating
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "n/a".into()),
+                    text(&r.applicability).replace('\n', " "),
+                    text(&r.reason).replace('\n', " ")
+                )
+                .unwrap();
+            }
+            out.push('\n');
+            for r in ratings.adrs.iter().filter(|r| !r.evidence.is_empty()) {
+                writeln!(out, "### ADR {} evidence\n", text(&r.id)).unwrap();
+                for c in &r.evidence {
+                    writeln!(out, "Source `{}`\n", text(&c.source)).unwrap();
+                    out.push_str(&quoted(&c.quote));
+                    out.push('\n');
+                }
+            }
+            continue;
+        }
         let Some(grade) = &task.grade else {
             continue;
         };
@@ -250,6 +281,7 @@ pub fn write(
         "events.jsonl",
         "report.json",
         "cost-plan.json",
+        "adr-ratings.json",
         "explain.md",
         "judge-packet.json",
         "evidence.json",

@@ -25,6 +25,12 @@ pub struct Receipt {
     pub finish_reason: String,
     pub reported_cost_usd: Option<f64>,
     pub total_tokens: Option<u64>,
+    #[serde(default)]
+    pub prompt_tokens: Option<u64>,
+    #[serde(default)]
+    pub completion_tokens: Option<u64>,
+    #[serde(default)]
+    pub reasoning_tokens: Option<u64>,
 }
 
 pub struct Reply {
@@ -86,7 +92,7 @@ impl Router {
         if !(1..=40).contains(&max_calls)
             || !budget_target.is_finite()
             || budget_target <= 0.0
-            || budget_target > cost::DEFAULT_BUDGET
+            || budget_target > cost::MAX_BUDGET
             || !(30..=1800).contains(&timeout_seconds)
         {
             return Err("invalid call limit, spending target or request timeout".into());
@@ -169,7 +175,7 @@ impl Router {
         system: &str,
         user: &str,
         max_tokens: usize,
-        structured: bool,
+        schema: Option<Value>,
     ) -> Result<Reply> {
         if self.dry_run {
             return Err("dry-run cannot dispatch paid requests".into());
@@ -182,19 +188,14 @@ impl Router {
         credential_check(system)?;
         credential_check(user)?;
         let mut body = json!({"model": model, "max_completion_tokens": max_tokens, "usage": {"include": true}, "messages": [{"role":"system","content":system},{"role":"user","content":user}]});
-        if structured {
+        let structured = schema.is_some();
+        if schema.is_none() {
+            // Reasoning tokens count against the output limit and can leave the explanation empty.
+            body["reasoning"] = json!({"effort":"low"});
+        }
+        if let Some(schema) = schema {
             body["temperature"] = json!(0);
-            body["response_format"] = json!({"type":"json_schema","json_schema":{"name":"review_grade","strict":true,"schema":{
-                "type":"object","additionalProperties":false,"required":["verdict","score","reasoning","findings","gaps"],"properties":{
-                    "verdict":{"type":"string","enum":["pass","fail","insufficient","not_applicable"]},
-                    "score":{"anyOf":[{"type":"integer","minimum":0,"maximum":10},{"type":"null"}]},
-                    "reasoning":{"type":"string"},"gaps":{"type":"array","items":{"type":"string"}},
-                    "findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["criterion","status","explanation","evidence","summary_quotes"],"properties":{
-                        "criterion":{"type":"string"},"status":{"type":"string","enum":["met","missing","unknown","not_applicable"]},"explanation":{"type":"string"},"summary_quotes":{"type":"array","items":{"type":"string"}},
-                        "evidence":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["source","quote"],"properties":{"source":{"type":"string"},"quote":{"type":"string"}}}}
-                    }}}
-                }
-            }}});
+            body["response_format"] = json!({"type":"json_schema","json_schema":{"name":"review_grade","strict":true,"schema":schema}});
         }
         self.meter.calls += 1;
         self.meter.estimated_cost_usd += estimate.estimated_usd;
@@ -263,6 +264,9 @@ impl Router {
             )?;
             return Err("provider cost unknown or exceeded estimated budget; response saved privately, no further requests allowed".into());
         }
+        if reply.content.trim().is_empty() {
+            return Err(format!("model returned no text (finish_reason {}, reasoning_tokens {:?}); usage receipt saved; a reasoning model may have spent the whole output limit; no retry", reply.receipt.finish_reason, reply.receipt.reasoning_tokens));
+        }
         Ok(reply)
     }
 }
@@ -289,8 +293,7 @@ pub fn parse_reply(raw: &str, requested: &str) -> Result<Reply> {
     }
     let content = choice["message"]["content"]
         .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .ok_or("model returned no text")?
+        .unwrap_or_default()
         .to_owned();
     let cost = value
         .pointer("/usage/cost")
@@ -307,6 +310,15 @@ pub fn parse_reply(raw: &str, requested: &str) -> Result<Reply> {
             finish_reason: finish.into(),
             reported_cost_usd: cost,
             total_tokens: value.pointer("/usage/total_tokens").and_then(Value::as_u64),
+            prompt_tokens: value
+                .pointer("/usage/prompt_tokens")
+                .and_then(Value::as_u64),
+            completion_tokens: value
+                .pointer("/usage/completion_tokens")
+                .and_then(Value::as_u64),
+            reasoning_tokens: value
+                .pointer("/usage/completion_tokens_details/reasoning_tokens")
+                .and_then(Value::as_u64),
         },
     })
 }
@@ -328,6 +340,15 @@ mod tests {
         let reply = parse_reply(&value.to_string(), "typesafe/jev-router").unwrap();
         assert_eq!(reply.receipt.finish_reason, "length");
         assert_eq!(reply.receipt.reported_cost_usd, Some(0.12));
+    }
+    #[test]
+    fn empty_text_keeps_the_usage_receipt() {
+        let value = json!({"model":"actual/model","choices":[{"finish_reason":"length","message":{"content":null}}],"usage":{"cost":0.01,"total_tokens":3000,"prompt_tokens":100,"completion_tokens":2900,"completion_tokens_details":{"reasoning_tokens":2900}}});
+        let reply = parse_reply(&value.to_string(), "google/gemini-4-neon").unwrap();
+        assert!(reply.content.is_empty());
+        assert_eq!(reply.receipt.reported_cost_usd, Some(0.01));
+        assert_eq!(reply.receipt.reasoning_tokens, Some(2900));
+        assert_eq!(reply.receipt.total_tokens, Some(3000));
     }
     #[test]
     fn config_escaping_does_not_allow_new_directives() {

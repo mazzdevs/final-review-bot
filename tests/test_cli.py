@@ -71,10 +71,28 @@ with open(trace,'a') as f: f.write(json.dumps({'model':body['model'],'judge':'re
 if mode=='http': print('{"error":"do not echo raw server body"}\n429'); sys.exit(0)
 if mode=='network_timeout': sys.exit(28)
 if 'response_format' not in body:
+ assert body['reasoning']=={'effort':'low'}
  content='src/widget.ts enables the new behavior for this synthetic feature.\ne2e/widget.test.ts uses the explicit ON test to mock the flag before checking behavior.\nThe assertions inspect outcomes without claiming any actual test execution.'
  if mode=='short': content='Only a short explanation exists here.'
+ if mode=='empty_text': content=None
  if mode=='missing_test': content=content.replace('explicit ON', 'the feature')
  finish='length' if mode=='summary_length' else 'stop'
+elif 'standard' in user:
+ d=next(x for x in user['evidence']['sources'] if x['kind']=='diff')
+ assert any(x['kind']=='author_claim' for x in user['evidence']['sources'])
+ assert len(user['local_applicability_hints'])==len(user['standard'])
+ rows=[]
+ for i,a in enumerate(user['standard']):
+  if i==0:
+   rows.append({'id':a['id'],'status':'pass','rating':9,'applicability':'The PR changes behavior.','reason':'The synthetic diff shows the required behavior is present.','evidence':[{'source':d['id'],'quote':'export const enabled = true;'}]})
+  else:
+   rows.append({'id':a['id'],'status':'not_applicable','rating':None,'applicability':'The ADR does not govern this change.','reason':'No matching artifact exists in this synthetic pull request.','evidence':[]})
+ if mode=='adr_na_rating': rows[1]['rating']=5
+ if mode=='adr_missing': rows.pop()
+ if mode=='adr_bad_quote': rows[0]['evidence'][0]['quote']='an invented quotation that is absent'
+ if mode=='adr_pass_no_evidence': rows[0]['evidence']=[]
+ content=json.dumps({'adrs':rows,'gaps':[]})
+ finish='stop'
 else:
  s=next(x for x in user['evidence']['sources'] if x['kind']=='head_source' and x['path'].startswith('e2e/'))
  failed=mode=='fail' or (mode=='eval' and user['evidence']['prs'][0]['reference']['number']==1)
@@ -87,7 +105,7 @@ else:
  if mode=='extra_field': grade['auto_approve']=True
  content=json.dumps(grade)
  finish='length' if mode=='judge_length' else 'stop'
-usage={'cost':0.70 if mode=='overrun' else 0.001,'total_tokens':80}
+usage={'cost':0.70 if mode=='overrun' else 0.001,'total_tokens':80,'prompt_tokens':50,'completion_tokens':30,'completion_tokens_details':{'reasoning_tokens':30 if mode=='empty_text' else 0}}
 if mode=='unpriced': usage.pop('cost')
 print(json.dumps({'model':body['model'],'choices':[{'finish_reason':finish,'message':{'content':content}}],'usage':usage})+'\n200')
 '''
@@ -318,7 +336,7 @@ class Cli(unittest.TestCase):
             result = self.run_cli('run', '--pr', 'synthetic/example#1', '--out-dir', str(self.home / (mode + str(len(extra)))), *extra)
             self.assertEqual(result.returncode, 2, result.stderr)
             self.assertEqual(self.calls(), [])
-        for invalid in ['0', '0.50', '5', 'NaN', 'inf']:
+        for invalid in ['0', '1.01', '5', 'NaN', 'inf']:
             self.assertEqual(self.run_cli('run', '--budget-usd', invalid).returncode, 2)
 
     def test_actual_cost_overrun_and_unknown_billing_stop_before_judge(self):
@@ -375,6 +393,110 @@ class Cli(unittest.TestCase):
         self.assertTrue((self.home / 'out/events.jsonl').is_file())
         self.assertIn('TOP\\_SECRET\\_EVAL\\_EXPECTATION', (self.home / 'out/evidence.md').read_text())
         self.assertTrue((self.home / 'out/TOP_SECRET_EVAL_EXPECTATION_1/evidence.md').is_file())
+
+    def standard(self, **override):
+        adr = lambda i, artifact, globs: {
+            "id": i, "slug": "slug-" + i, "title": "Synthetic ADR " + i, "category": "synthetic", "status": "accepted",
+            "declared_repos": ["all"], "source_path": f"policies/{i}.md", "source_sha256": "a" * 64,
+            "applicability": {"target_repos": ["*"], "artifact_types": [artifact], "file_globs": globs,
+                              "content_signals": [], "applies_when": ["synthetic"], "not_applicable_when": ["synthetic"]},
+            "judging": {"pass_score": None, "evidence_sources": ["diff"], "blocking": True},
+            "requirements": ["Synthetic requirement."], "pass_criteria": "met", "fail_criteria": "unmet"}
+        value = {"schema_version": 1, "id": "synthetic", "title": "Synthetic", "source": {"repo": "o/policies", "ref": "main", "commit": "b" * 40},
+                 "adrs": [adr("A1", "pull_request", ["**"]), adr("A2", "pull_request", ["**/*.md"]), adr("A3", "jira_ec_ticket", ["**"])]}
+        value.update(override)
+        path = self.home / "standard.json"
+        path.write_text(json.dumps(value))
+        return path
+
+    def adr_run(self, mode="adr", *extra, standard=True):
+        self.scripts(mode)
+        args = ["run", "--pr", "synthetic/example#1", "--out-dir", str(self.home / "out"),
+                "--workflow", str(ROOT / "workflows/adr-standard.json"), "--budget-usd", "1.00"]
+        if standard:
+            args += ["--standard", str(self.standard())]
+        return self.run_cli(*args, *extra)
+
+    def test_adr_standard_writes_a_separate_report_with_unscored_not_applicable(self):
+        result = self.adr_run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([c["judge"] for c in self.calls()], [False, True])
+        printed = json.loads(result.stdout)
+        self.assertEqual(printed["adr_ratings"], str(self.home / "out/adr-ratings.json"))
+        path = self.home / "out/adr-ratings.json"
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        ratings = json.loads(path.read_text())
+        self.assertEqual([a["id"] for a in ratings["adrs"]], ["A1", "A2", "A3"])
+        self.assertEqual([a["status"] for a in ratings["adrs"]], ["pass", "not_applicable", "not_applicable"])
+        self.assertEqual([a["rating"] for a in ratings["adrs"]], [9, None, None])
+        summary = ratings["summary"]
+        self.assertEqual((summary["total"], summary["applicable"], summary["not_applicable"], summary["rated"]), (3, 1, 2, 1))
+        self.assertEqual(summary["mean_rating"], 9.0)
+        self.assertEqual(summary["not_applicable_ids"], ["A2", "A3"])
+        self.assertEqual(ratings["adrs"][2]["hint"]["basis"], "artifact type is not a pull request")
+        self.assertFalse(ratings["adrs"][2]["hint_overridden"])
+        self.assertFalse(ratings["adrs"][1]["hint_overridden"])
+        self.assertEqual(ratings["receipt"]["reported_cost_usd"], 0.001)
+        self.assertEqual(len(ratings["standard"]["file_sha256"]), 64)
+        report = json.loads((self.home / "out/report.json").read_text())["report"]
+        self.assertEqual(report["outcome"], "pass")
+        self.assertIn("ADR ratings", (self.home / "out/evidence.md").read_text())
+        self.assertEqual(len(json.loads((self.home / "out/adr-hints.json").read_text())), 3)
+
+    def test_invalid_adr_ratings_fail_closed_without_a_report(self):
+        for mode in ["adr_na_rating", "adr_missing", "adr_bad_quote", "adr_pass_no_evidence"]:
+            with self.subTest(mode=mode):
+                self.trace.unlink(missing_ok=True)
+                self.scripts(mode)
+                out = self.home / mode
+                result = self.run_cli("run", "--pr", "synthetic/example#1", "--out-dir", str(out),
+                                      "--workflow", str(ROOT / "workflows/adr-standard.json"), "--standard", str(self.standard()),
+                                      "--budget-usd", "1.00")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertFalse((out / "adr-ratings.json").exists())
+                self.assertTrue((out / "adr-judge-response.json").is_file())
+                self.assertEqual(len(self.calls()), 2)
+
+    def test_standard_is_required_exactly_when_the_workflow_uses_it(self):
+        self.assertEqual(self.adr_run(standard=False).returncode, 2)
+        self.assertEqual(self.calls(), [])
+        self.scripts("pass")
+        result = self.run_cli("run", "--pr", "synthetic/example#1", "--out-dir", str(self.home / "other"), "--standard", str(self.standard()))
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(self.calls(), [])
+
+    def test_invalid_standard_is_rejected_before_spend(self):
+        self.scripts("adr")
+        for n, override in enumerate([{"schema_version": 2}, {"adrs": []}, {"source": {"repo": "o/p", "ref": "main", "commit": "main"}}, {"unknown": 1}]):
+            result = self.run_cli("run", "--pr", "synthetic/example#1", "--out-dir", str(self.home / f"bad{n}"),
+                                  "--workflow", str(ROOT / "workflows/adr-standard.json"), "--standard", str(self.standard(**override)))
+            self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_adr_dry_run_plans_hints_without_calls_and_budget_ceiling_is_one_dollar(self):
+        self.env.pop("OPENROUTER_API_KEY")
+        result = self.adr_run("adr", "--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["outcome"], "planned")
+        self.assertEqual(self.calls(), [])
+        self.assertFalse((self.home / "out/adr-ratings.json").exists())
+        self.assertEqual(self.run_cli("run", "--budget-usd", "1.01").returncode, 2)
+
+    def test_eval_does_not_accept_a_standard(self):
+        self.assertEqual(self.run_cli("eval", "--cases", "x.json", "--standard", "s.json").returncode, 2)
+
+    def test_http_200_usage_is_recorded_when_text_is_empty(self):
+        result = self.review("empty_text")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        report = json.loads((self.home / "out/report.json").read_text())
+        self.assertIn("returned no text", report["report"]["error"])
+        receipt = json.loads((self.home / "out/call-01-receipt.json").read_text())
+        self.assertEqual(receipt["reported_cost_usd"], 0.001)
+        self.assertEqual(receipt["reasoning_tokens"], 30)
+        meter = report["meter_cumulative"]
+        self.assertEqual(meter["unpriced_calls"], 0)
+        self.assertEqual(meter["total_tokens"], 80)
+        self.assertEqual(len(self.calls()), 1)
 
 
 if __name__ == "__main__":

@@ -70,7 +70,7 @@ Unchanged tests/harnesses require repeated `--context-path PATH`; explicit conte
 
 ## Sub-$0.50 cost design—not a billing guarantee
 
-The invocation budget defaults to **$0.49**, and `--budget-usd` may lower, not raise it. Evaluation cases share that budget.
+The invocation budget defaults to **$0.49**; `--budget-usd` may lower it or, for larger plans such as the ADR judge, raise it to at most $1.00. Evaluation cases share that budget.
 
 Before the first paid request, the bot estimates the entire explanation-plus-judges plan, including maximum explanation space in the judge input. Each actual request is checked again. Reservations include bounded output, a **25% margin**, and an input heuristic of **UTF-8 bytes / 3 +512 framing tokens**. Cache discounts are not assumed; eligible long-context pricing tiers are considered conservatively.
 
@@ -96,6 +96,26 @@ The bundled rubric is pinned in the owner's private `mazzdevs/mazzdevs-swe-prefe
 The bundled judge packet is LD/E2E-focused. Other policies may need additional explicit context. Default-on loops and unit mocks do not establish flag-ON E2E coverage. Shared initialization needs ambient load, untouched dirty/Save state and navigation coverage; explicit OFF evidence matters where compatibility is claimed. Existing pinned tests can suffice; a new test file is not inherently required.
 
 Verdicts: `pass`, `fail`, `insufficient`, `not_applicable`. Passing criteria need exact visible head/context quotations **and exact quotations of the explanation claims being assessed**. Both are checked locally; invented summary/source quotations or a met finding without a claim link are rejected. The explanation and PR description are not source proof. Grades remain advisory, not execution records, human approval or merge readiness. Omitted necessary context should produce `insufficient`, not a guessed pass.
+
+## ADR standard judge
+
+One private JSON file can drive a single Jev call that rates a PR against **every** ADR in a policy repository:
+
+```sh
+final-review-bot run --workflow workflows/adr-standard.json \
+  --standard "$HOME/private/adr-standard.json" --budget-usd 1.00 \
+  --pr example-org/app#123 --summary-model google/gemini-3.8-flash
+```
+
+The workflow's `adr_judge` task is the only judge and requires `--standard`; `--standard` is rejected for other workflows and for `eval`. The standard is schema-validated (`schema_version: 1`, `deny_unknown_fields`) and pinned to a source repository commit. Each ADR also has a `judging` block: optional `pass_score` override, `evidence_sources` (`diff`, `pr_description`, `context`) that a passing quotation must come from, and `blocking` (a non-blocking ADR is rated and reported but cannot fail the run). Each ADR has an `id`, `slug`, `title`, `category`, pinned `source_path` + `source_sha256`, `requirements`, `pass_criteria`/`fail_criteria`, and `applicability`: `target_repos`, `artifact_types`, `file_globs`, `content_signals`, `applies_when`, `not_applicable_when`. Keep real standards outside this repository.
+
+**Applicability is a hybrid.** Locally and deterministically, each ADR gets a hint (`adr-hints.json`) from structure only: artifact type must include `pull_request`, a target repository must match, a changed path must match a file glob (`*`, `**`, `?`), and, when `content_signals` exist, one must appear in the diff or PR description. Jev receives the hints and every ADR's full text, and its structured verdict is authoritative; each `adr-ratings.json` entry records `hint`, `hint_overridden`, and Jev's own one-sentence `applicability`. Pure Jev evaluation would make N/A irreproducible; pure deterministic gating would miss semantic conditions such as "new logic" or "metrics surface".
+
+**`adr-ratings.json`** (0600, in the run directory) has `summary` and one `adrs[]` record per standard ADR, so N/A ADRs always appear. `status` is `pass|fail|insufficient|not_applicable`; `rating` is an integer 0–10 for `pass` (≥ `pass_score`) and `fail` (< `pass_score`), and `null` for `insufficient` and `not_applicable`. The summary counts applicable vs. not applicable ADRs and averages only rated ADRs, so N/A neither inflates nor penalizes. Local validation requires exactly one entry per ADR, no unknown IDs, no N/A/insufficient rating, a `pass` quotation, and every quotation to be an exact substring of a visible source (complete diff, PR description, explicit context). The PR description is an author claim: it proves what the author wrote (for example required sections), not behavior. The run outcome is `fail` if any ADR fails, else `insufficient`, `pass`, or `not_applicable`.
+
+The judge packet holds the complete diff, PR description and explicit context only; changed-file bodies are represented by the diff. With 18 ADRs Jev needs a larger output allowance (`max_output_tokens` 8000 in the bundled workflow), so an ADR run reserves roughly $0.7 under the assumed Jev price. `--budget-usd` accepts up to **$1.00** (default stays $0.49); this is still an estimate, not a billing cap.
+
+Explanation requests ask for low reasoning effort, and the bundled ADR workflow allows 6000 explanation tokens, because reasoning tokens count against the output limit and a tight limit can leave empty text; such a response now keeps its usage receipt (cost, tokens, `reasoning_tokens`) and then fails without retry.
 
 ## Privacy and artifacts
 
@@ -125,7 +145,7 @@ Use `--timeout-seconds 900` for slow requests (30–1800; default 300). A timeou
 
 ## Evaluation and offline checks
 
-`final-review-bot eval --cases "$HOME/private/cases.json" --dry-run` plans 2–12 cases without paid calls. Remove `--dry-run` only after approving the spending assumptions. Case JSON has `version:1` and entries with `id`, `prs`, immutable `heads`, optional `context_paths`, `expected`, and optional `min_score`/`max_score`. Expected labels stay local and are never sent to models. Real cases/reports belong outside this repository.
+`final-review-bot eval --cases "$HOME/private/cases.json" --dry-run` plans 2–12 cases without paid calls. Remove `--dry-run` only after approving the spending assumptions. Case JSON has `version:1` and entries with `id`, `prs`, immutable `heads`, optional `context_paths`, `expected`, and optional `min_score`/`max_score`. Expected labels stay local and are never sent to models. Real cases/reports belong outside this repository. Evaluation does not support ADR-standard workflows.
 
 Run exits: 0 pass/not-applicable/**planned**, 1 failed review, 2 operational/incomplete, 3 insufficient. Actual evaluation exits 0 only when every expected verdict/range matches; `not_applicable` is not a compliant positive. Dry-run evaluation reports `all_planned`, with `all_matched:null`.
 
