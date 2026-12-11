@@ -1,6 +1,8 @@
-use crate::{credential_check, digest, gh, valid_sha, Result, MAX_BYTES};
+use crate::{credential_check, digest, gh, git, read_bounded, valid_sha, Result, MAX_BYTES};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PrRef {
@@ -149,8 +151,71 @@ pub struct Evidence {
     pub limitations: Vec<String>,
 }
 
+fn read_local_file(dir: &Path, path: &str) -> Result<String> {
+    if !safe_path(path) {
+        return Err("unsafe or potentially secret local file path".into());
+    }
+    let full = dir.join(path);
+    let text = read_bounded(&full, MAX_BYTES / 2)?;
+    if text.contains('\0') {
+        return Err("binary source is unsupported; refusing incomplete review".into());
+    }
+    credential_check(&text)?;
+    Ok(text)
+}
+
+fn untracked_diff_block(path: &str, content: &str) -> String {
+    let lines: Vec<&str> = content.lines().collect();
+    let count = lines.len();
+    let mut out = format!(
+        "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n"
+    );
+    if count > 0 {
+        out.push_str(&format!("@@ -0,0 +1,{count} @@\n"));
+        for line in lines {
+            out.push('+');
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+pub fn parse_local_dir(value: &str) -> Result<(Option<String>, PathBuf)> {
+    let (scope, raw_path) = match value.split_once('=') {
+        Some((scope, path)) if valid_repo(scope) => (Some(scope.to_owned()), path),
+        _ => (None, value),
+    };
+    if raw_path.is_empty() {
+        return Err("local directory path must not be empty".into());
+    }
+    Ok((scope, PathBuf::from(raw_path)))
+}
+
 impl Evidence {
     pub fn snapshot(refs: &[PrRef], contexts: &[String]) -> Result<Self> {
+        Self::snapshot_with_local(refs, contexts, &[])
+    }
+    pub fn snapshot_with_local(
+        refs: &[PrRef],
+        contexts: &[String],
+        local_dirs: &[(Option<String>, PathBuf)],
+    ) -> Result<Self> {
+        for (scope, dir) in local_dirs {
+            if let Some(repo) = scope {
+                if !valid_repo(repo) || !refs.iter().any(|r| r.repo.eq_ignore_ascii_case(repo)) {
+                    return Err("local-dir scope must name a selected PR repository".into());
+                }
+            } else if refs.len() > 1 {
+                return Err(
+                    "unscoped --local-dir is only allowed with a single PR; use OWNER/REPO=PATH"
+                        .into(),
+                );
+            }
+            if !dir.is_dir() {
+                return Err("local directory does not exist".into());
+            }
+        }
         let contexts = contexts
             .iter()
             .map(|value| {
@@ -193,6 +258,174 @@ impl Evidence {
             let base = text(&comparison, "/merge_base_commit/sha")?.to_owned();
             if !valid_sha(&base) {
                 return Err("GitHub returned invalid merge-base SHA".into());
+            }
+            let local_dir = local_dirs
+                .iter()
+                .find(|(scope, _)| {
+                    scope
+                        .as_deref()
+                        .is_none_or(|repo| repo.eq_ignore_ascii_case(&reference.repo))
+                })
+                .map(|(_, dir)| dir.as_path());
+            if let Some(dir) = local_dir {
+                let local_head = git(dir, &["rev-parse", "--verify", "HEAD"])?;
+                if local_head.trim() != head {
+                    return Err("local directory HEAD does not match PR head SHA".into());
+                }
+                git(dir, &["cat-file", "-e", &format!("{base}^{{commit}}")])?;
+                let dirty_tracked: HashSet<String> = git(dir, &["diff", "--name-only", "HEAD"])?
+                    .lines()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                let name_status = git(dir, &["diff", "--name-status", &base])?;
+                let untracked: Vec<String> =
+                    git(dir, &["ls-files", "--others", "--exclude-standard"])?
+                        .lines()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                let tracked_entries: Vec<&str> = name_status
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .collect();
+                let total = tracked_entries.len() + untracked.len();
+                if total == 0 || total > 200 {
+                    return Err("local PR overlay must have 1–200 changed files".into());
+                }
+                let mut diff = git(dir, &["diff", &base])?;
+                let mut added_blocks = String::new();
+                for path in &untracked {
+                    let content = read_local_file(dir, path)?;
+                    added_blocks.push_str(&untracked_diff_block(path, &content));
+                }
+                if !diff.is_empty() && !diff.ends_with('\n') && !added_blocks.is_empty() {
+                    diff.push('\n');
+                }
+                diff.push_str(&added_blocks);
+                let additions = diff
+                    .lines()
+                    .filter(|line| line.starts_with('+') && !line.starts_with("+++ "))
+                    .count();
+                let deletions = diff
+                    .lines()
+                    .filter(|line| line.starts_with('-') && !line.starts_with("--- "))
+                    .count();
+                let changed_lines = additions + deletions;
+                let diff_rev = if dirty_tracked.is_empty() && untracked.is_empty() {
+                    head.as_str()
+                } else {
+                    "local-working-tree"
+                };
+                result.sources.push(Source::new(
+                    "diff",
+                    &reference.repo,
+                    diff_rev,
+                    "PR.diff",
+                    diff,
+                )?);
+                result.sources.push(Source::new(
+                    "author_claim",
+                    &reference.repo,
+                    &head,
+                    "PR-description.md",
+                    meta["body"].as_str().unwrap_or("").into(),
+                )?);
+                for line in tracked_entries {
+                    let parts: Vec<&str> = line.split('\t').collect();
+                    let status = parts.first().copied().unwrap_or("");
+                    let (old_path, new_path) = if status.starts_with('R') || status.starts_with('C')
+                    {
+                        if parts.len() < 3 {
+                            return Err("invalid git rename status line".into());
+                        }
+                        (parts[1], parts[2])
+                    } else {
+                        if parts.len() < 2 {
+                            return Err("invalid git diff status line".into());
+                        }
+                        (parts[1], parts[1])
+                    };
+                    if !safe_path(new_path) || !safe_path(old_path) {
+                        return Err("unsafe or potentially secret changed-file path".into());
+                    }
+                    if status != "D" {
+                        let rev = if dirty_tracked.contains(new_path) {
+                            "local-working-tree"
+                        } else {
+                            head.as_str()
+                        };
+                        let content = read_local_file(dir, new_path)?;
+                        result.add_local_content(
+                            &reference.repo,
+                            rev,
+                            new_path,
+                            "head_source",
+                            content,
+                        )?;
+                    }
+                    if status != "A" {
+                        let content = git(dir, &["show", &format!("{base}:{old_path}")])?;
+                        if content.contains('\0') {
+                            return Err(
+                                "binary source is unsupported; refusing incomplete review".into()
+                            );
+                        }
+                        result.add_local_content(
+                            &reference.repo,
+                            &base,
+                            old_path,
+                            "base_source",
+                            content,
+                        )?;
+                    }
+                    result.check_size()?;
+                }
+                for path in &untracked {
+                    let content = read_local_file(dir, path)?;
+                    result.add_local_content(
+                        &reference.repo,
+                        "local-working-tree",
+                        path,
+                        "head_source",
+                        content,
+                    )?;
+                    result.check_size()?;
+                }
+                for (scope, path) in &contexts {
+                    if scope.is_none_or(|repo| repo.eq_ignore_ascii_case(&reference.repo)) {
+                        let rev = if dirty_tracked.contains(*path)
+                            || untracked.iter().any(|u| u == path)
+                        {
+                            "local-working-tree"
+                        } else {
+                            head.as_str()
+                        };
+                        let content = read_local_file(dir, path)?;
+                        result.add_local_content(
+                            &reference.repo,
+                            rev,
+                            path,
+                            "context_source",
+                            content,
+                        )?;
+                        result.check_size()?;
+                    }
+                }
+                result.limitations.push(format!(
+                    "Local working-tree overlay applied for {} on top of pinned commit {}; uncommitted/untracked local edits are included and are not pushed to GitHub.",
+                    reference.repo, head
+                ));
+                result.prs.push(PrSnapshot {
+                    reference: reference.clone(),
+                    title: text(&meta, "/title")?.into(),
+                    head,
+                    base,
+                    base_branch_head,
+                    changed_files: total,
+                    changed_lines,
+                });
+                continue;
             }
             let total = count(&meta, "changed_files")?;
             if total == 0 || total > 200 {
@@ -293,6 +526,25 @@ impl Evidence {
         }
         Ok(result)
     }
+    fn add_local_content(
+        &mut self,
+        repo: &str,
+        revision: &str,
+        path: &str,
+        kind: &str,
+        content: String,
+    ) -> Result<()> {
+        if !self.sources.iter().any(|source| {
+            source.repo == repo
+                && source.revision == revision
+                && source.path == path
+                && source.kind == kind
+        }) {
+            self.sources
+                .push(Source::new(kind, repo, revision, path, content)?);
+        }
+        Ok(())
+    }
     fn add_file(&mut self, repo: &str, revision: &str, path: &str, kind: &str) -> Result<()> {
         if !self.sources.iter().any(|source| {
             source.repo == repo
@@ -360,5 +612,18 @@ mod tests {
         }
         assert!(safe_path("src/env.rs"));
         assert_eq!(encoded_path("src/a b.ts"), "src/a%20b.ts");
+    }
+    #[test]
+    fn local_dir_parsing_and_untracked_diff() {
+        let (scope, path) = parse_local_dir("owner/repo=/tmp/wt").unwrap();
+        assert_eq!(scope.as_deref(), Some("owner/repo"));
+        assert_eq!(path, PathBuf::from("/tmp/wt"));
+        let (scope, path) = parse_local_dir("/tmp/wt").unwrap();
+        assert!(scope.is_none());
+        assert_eq!(path, PathBuf::from("/tmp/wt"));
+        assert!(parse_local_dir("").is_err());
+        let block = untracked_diff_block("e2e/a.test.ts", "test('x', () => {});\n");
+        assert!(block.contains("+++ b/e2e/a.test.ts"));
+        assert!(block.contains("+test('x', () => {});"));
     }
 }

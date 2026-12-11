@@ -112,6 +112,17 @@ pub fn gh(args: &[&str]) -> Result<String> {
         .map_err(|_| "GitHub response is not UTF-8".into())
 }
 
+pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let mut cmd = Command::new("timeout");
+    cmd.args(["--kill-after=5s", "45s", "git", "-C"])
+        .arg(dir)
+        .args(args)
+        .env("GIT_PAGER", "cat")
+        .env_remove("OPENROUTER_API_KEY");
+    String::from_utf8(capture(&mut cmd, None, MAX_BYTES)?)
+        .map_err(|_| "git output is not UTF-8".into())
+}
+
 pub fn digest(text: &[u8]) -> Result<String> {
     let output = capture(&mut Command::new("sha256sum"), Some(text), 256)?;
     let hash = String::from_utf8(output)

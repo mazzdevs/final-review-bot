@@ -68,6 +68,8 @@ Explanation-model precedence: `--summary-model`, `FINAL_REVIEW_MODEL`, then `PI_
 
 Unchanged tests/harnesses require repeated `--context-path PATH`; explicit context is sent completely or refused as too large. In a multi-repo PR set use `--context-path 'example-org/frontend::e2e/fixtures/flags.ts'` to scope a file to that repository; unscoped paths apply to every selected repository. An unknown repository scope is rejected before spending. `--expect-head SHA` pins each PR in the same order. A moving or unexpected head fails before model calls.
 
+To review uncommitted/untracked local fixes on top of a PR without committing or pushing, pass `--local-dir PATH` (or `--local-dir 'example-org/frontend=PATH'` in a multi-repo PR set). The local checkout's `HEAD` must match the PR's pinned head SHA and contain its merge-base commit; local dirty/untracked edits are overlaid into the private snapshot and marked as `local-working-tree` in the evidence report. `--local-dir` is not accepted by `eval`.
+
 ## Sub-$0.50 cost design—not a billing guarantee
 
 The invocation budget defaults to **$0.49**; `--budget-usd` may lower it or, for larger plans such as the ADR judge, raise it to at most $1.00. Evaluation cases share that budget.

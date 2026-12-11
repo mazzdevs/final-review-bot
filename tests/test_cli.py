@@ -10,19 +10,21 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = Path(os.environ.get("FRB_TEST_BINARY", ROOT / "target/debug/final-review-bot"))
 GH = r'''#!/usr/bin/env python3
-import json,sys
+import json,os,sys
 mode=__MODE__
 a=sys.argv[1:]
 assert a[0]=='api'
 p=a[1]
+head_sha=os.environ.get('FRB_TEST_HEAD_SHA', 'a'*40)
+base_sha=os.environ.get('FRB_TEST_BASE_SHA', ('c' if mode=='base_ahead' else 'b')*40)
 if '/compare/' in p:
- print(json.dumps({'merge_base_commit':{'sha':('c' if mode=='base_ahead' else 'b')*40}}))
+ print(json.dumps({'merge_base_commit':{'sha':base_sha}}))
 elif '/pulls/' in p and '/files?' in p:
  print(json.dumps([{'filename':'src/widget.ts','status':'added'},{'filename':'e2e/widget.test.ts','status':'added'}]))
 elif '/pulls/' in p and 'Accept: application/vnd.github.diff' in a:
  print('diff --git a/src/widget.ts b/src/widget.ts\nnew file mode 100644\n@@ -0,0 +1 @@\n+export const enabled = true;\ndiff --git a/e2e/widget.test.ts b/e2e/widget.test.ts\nnew file mode 100644\n@@ -0,0 +1 @@\n+test("explicit ON", () => mockFlag("sample", true));'.replace('+export const enabled = true;', '+' + 'export const enabled = true;' * (12000 if mode=='large_source' else 1)))
 elif '/pulls/' in p:
- print(json.dumps({'head':{'sha':'a'*40},'base':{'sha':'b'*40},'changed_files':3 if mode=='missing_file' else 2,'additions':2,'deletions':0,'body':'Green CI is an author claim.','title':'Synthetic feature'}))
+ print(json.dumps({'head':{'sha':head_sha},'base':{'sha':os.environ.get('FRB_TEST_BASE_SHA', 'b'*40)},'changed_files':3 if mode=='missing_file' else 2,'additions':2,'deletions':0,'body':'Green CI is an author claim.','title':'Synthetic feature'}))
 elif '/contents/adr/' in p:
  if mode=='missing_rubric': sys.exit(1)
  print('## Decision\nRequire explicit ON E2E injection and honest evidence, not a passive default. Every applicable coverage requirement must be demonstrated.\n## Example\nDO_NOT_LEAK_NEGATIVE_CASE')
@@ -497,6 +499,45 @@ class Cli(unittest.TestCase):
         self.assertEqual(meter["unpriced_calls"], 0)
         self.assertEqual(meter["total_tokens"], 80)
         self.assertEqual(len(self.calls()), 1)
+
+    def test_local_dir_overlays_uncommitted_and_untracked_files(self):
+        repo = self.home / "local-repo"
+        repo.mkdir()
+        git_env = {**os.environ, "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "t@example.com",
+                   "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "t@example.com"}
+        def run_git(*args):
+            return subprocess.run(["git", "-C", str(repo), *args], check=True, text=True, capture_output=True, env=git_env).stdout.strip()
+        run_git("init", "-q")
+        (repo / "src").mkdir()
+        (repo / "src/widget.ts").write_text("export const enabled = false;\n")
+        run_git("add", "src/widget.ts")
+        run_git("commit", "-q", "-m", "base")
+        base_sha = run_git("rev-parse", "HEAD")
+        (repo / "src/widget.ts").write_text("export const enabled = true;\n")
+        run_git("add", "src/widget.ts")
+        run_git("commit", "-q", "-m", "pr head")
+        head_sha = run_git("rev-parse", "HEAD")
+        (repo / "e2e").mkdir()
+        (repo / "e2e/widget.test.ts").write_text('test("explicit ON", () => mockFlag("sample", true));\n')
+        self.env["FRB_TEST_BASE_SHA"] = base_sha
+        self.env["FRB_TEST_HEAD_SHA"] = head_sha
+        self.scripts("pass")
+        result = self.run_cli("run", "--pr", "synthetic/example#1", "--expect-head", head_sha,
+                              "--local-dir", f"synthetic/example={repo}", "--out-dir", str(self.home / "local-out"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        evidence = json.loads((self.home / "local-out/evidence.json").read_text())
+        self.assertTrue(any(s["path"] == "e2e/widget.test.ts" and s["revision"] == "local-working-tree" for s in evidence["sources"]))
+        self.assertTrue(any("Local working-tree overlay" in item for item in evidence["limitations"]))
+        md = (self.home / "local-out/evidence.md").read_text()
+        self.assertIn("(uncommitted local overlay)", md)
+        self.assertNotIn("(invalid link provenance)", md)
+        # Mismatched HEAD fails before spend
+        self.env["FRB_TEST_HEAD_SHA"] = "f" * 40
+        bad = self.run_cli("run", "--pr", "synthetic/example#1", "--local-dir", str(repo), "--out-dir", str(self.home / "local-bad"))
+        self.assertEqual(bad.returncode, 2)
+        self.assertEqual(len(self.calls()), 2)
+        # eval rejects --local-dir
+        self.assertEqual(self.run_cli("eval", "--cases", "x.json", "--local-dir", str(repo)).returncode, 2)
 
 
 if __name__ == "__main__":
